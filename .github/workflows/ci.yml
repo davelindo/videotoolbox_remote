@@ -46,12 +46,12 @@ env:
     --enable-ffplay
     --enable-videotoolbox-remote
     --disable-debug
+    --disable-doc
 
 jobs:
   # Jobs using videotoolbox-remote-runner execute repository code on self-hosted
-  # Linux infrastructure. PR-triggered self-hosted jobs must include the trusted
-  # author guard used by ffmpeg-build-linux and obs-plugin. github-actions[bot]
-  # is reserved for first-party automation PRs if that path is added later.
+  # Linux infrastructure (currently release publication and nightly metadata
+  # updates, which are non-PR events).
   changes:
     name: Detect changes
     runs-on: ubuntu-latest
@@ -85,6 +85,7 @@ jobs:
           bash tests/test_is_semver_tag.sh
           bash tests/test_classify_ci_ref.sh
           bash tests/test_ccache_usage.sh
+          bash tests/test_ci_docker_build.sh
           python3 tests/test_launchd_plist.py
           python3 tests/test_recover_ci_runner.py
           bash tests/test_macos_deployment_target.sh
@@ -127,6 +128,7 @@ jobs:
               - 'Makefile'
             vaapi_driver:
               - 'vaapi-driver/**'
+              - '.dockerignore'
               - 'tests/integration/mock_vtremoted/mock_vtremoted.py'
               - 'tests/integration/run_obs_pipeline.py'
               - 'tests/integration/run_transport_regressions.py'
@@ -153,6 +155,8 @@ jobs:
               - 'README.md'
             ci:
               - '.github/workflows/**'
+              - 'docker/**'
+              - '.dockerignore'
               - 'scripts/**'
               - 'tests/test_*.sh'
 
@@ -174,12 +178,281 @@ jobs:
             echo "value=false" >> "$GITHUB_OUTPUT"
           fi
 
+  ci-images-amd64:
+    name: Prepare CI images (linux-amd64)
+    needs: changes
+    if: >-
+      needs.changes.outputs.release_candidate == 'true' ||
+      (github.event_name == 'schedule' && needs.changes.outputs.publishable == 'true') ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish_nightly) ||
+      needs.changes.outputs.semver_tag == 'true' ||
+      (github.event_name != 'schedule' && (
+        needs.changes.outputs.ffmpeg == 'true' ||
+        needs.changes.outputs.vaapi_driver == 'true' ||
+        needs.changes.outputs.obs_plugin == 'true' ||
+        needs.changes.outputs.ci == 'true'
+      ))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      ffmpeg_image: ${{ steps.meta.outputs.ffmpeg_image }}
+      vaapi_image: ${{ steps.meta.outputs.vaapi_image }}
+      obs_image: ${{ steps.meta.outputs.obs_image }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            docker/ci
+            scripts
+      - name: Compute CI image metadata
+        id: meta
+        env:
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          RELEASE_CANDIDATE: ${{ needs.changes.outputs.release_candidate }}
+          PUBLISHABLE: ${{ needs.changes.outputs.publishable }}
+          PUBLISH_NIGHTLY: ${{ inputs.publish_nightly }}
+          SEMVER_TAG: ${{ needs.changes.outputs.semver_tag }}
+          CHG_FFMPEG: ${{ needs.changes.outputs.ffmpeg }}
+          CHG_VAAPI: ${{ needs.changes.outputs.vaapi_driver }}
+          CHG_OBS: ${{ needs.changes.outputs.obs_plugin }}
+          CHG_CI: ${{ needs.changes.outputs.ci }}
+        run: |
+          tag="$(bash scripts/ci_image_tag.sh amd64)"
+          repo_lc="${GITHUB_REPOSITORY,,}"
+          ffmpeg_image="ghcr.io/${repo_lc}/ci-ffmpeg-amd64:${tag}"
+          vaapi_image="ghcr.io/${repo_lc}/ci-vaapi-amd64:${tag}"
+          obs_image="ghcr.io/${repo_lc}/ci-obs-amd64:${tag}"
+
+          can_push=false
+          if [[ "${GITHUB_EVENT_NAME}" != "pull_request" || "${PR_HEAD_REPO}" == "${GITHUB_REPOSITORY}" ]]; then
+            can_push=true
+          fi
+
+          want_all=false
+          if [[ "${RELEASE_CANDIDATE}" == "true" || "${SEMVER_TAG}" == "true" ]] || \
+             [[ "${GITHUB_EVENT_NAME}" == "schedule" && "${PUBLISHABLE}" == "true" ]] || \
+             [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${PUBLISH_NIGHTLY}" == "true" ]]; then
+            want_all=true
+          fi
+
+          want_ffmpeg=false
+          want_vaapi=false
+          want_obs=false
+          if [[ "${want_all}" == "true" || ( "${GITHUB_EVENT_NAME}" != "schedule" && ( "${CHG_FFMPEG}" == "true" || "${CHG_CI}" == "true" ) ) ]]; then
+            want_ffmpeg=true
+          fi
+          if [[ "${want_all}" == "true" || ( "${GITHUB_EVENT_NAME}" != "schedule" && ( "${CHG_VAAPI}" == "true" || "${CHG_CI}" == "true" ) ) ]]; then
+            want_vaapi=true
+          fi
+          if [[ "${RELEASE_CANDIDATE}" == "true" || "${SEMVER_TAG}" == "true" ]] || \
+             [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${PUBLISH_NIGHTLY}" == "true" ]] || \
+             [[ "${GITHUB_EVENT_NAME}" != "schedule" && ( "${CHG_OBS}" == "true" || "${CHG_CI}" == "true" ) ]]; then
+            want_obs=true
+          fi
+
+          {
+            printf 'tag=%s\n' "${tag}"
+            printf 'ffmpeg_image=%s\n' "${ffmpeg_image}"
+            printf 'vaapi_image=%s\n' "${vaapi_image}"
+            printf 'obs_image=%s\n' "${obs_image}"
+            printf 'can_push=%s\n' "${can_push}"
+            printf 'want_ffmpeg=%s\n' "${want_ffmpeg}"
+            printf 'want_vaapi=%s\n' "${want_vaapi}"
+            printf 'want_obs=%s\n' "${want_obs}"
+          } >> "$GITHUB_OUTPUT"
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Check cached CI images in GHCR
+        id: inspect
+        env:
+          FFMPEG_IMAGE: ${{ steps.meta.outputs.ffmpeg_image }}
+          VAAPI_IMAGE: ${{ steps.meta.outputs.vaapi_image }}
+          OBS_IMAGE: ${{ steps.meta.outputs.obs_image }}
+          WANT_FFMPEG: ${{ steps.meta.outputs.want_ffmpeg }}
+          WANT_VAAPI: ${{ steps.meta.outputs.want_vaapi }}
+          WANT_OBS: ${{ steps.meta.outputs.want_obs }}
+          CAN_PUSH: ${{ steps.meta.outputs.can_push }}
+        run: |
+          build_ffmpeg=false
+          build_vaapi=false
+          build_obs=false
+          build_any=false
+
+          check_image() {
+            local want="$1" image="$2"
+            if [[ "${want}" != "true" ]]; then
+              return 1
+            fi
+            if docker manifest inspect "${image}" >/dev/null 2>&1; then
+              echo "GHCR cache hit: ${image}"
+              return 1
+            fi
+            echo "GHCR cache miss: ${image}"
+            return 0
+          }
+
+          if check_image "${WANT_FFMPEG}" "${FFMPEG_IMAGE}"; then
+            build_ffmpeg=true
+            build_any=true
+          fi
+          if check_image "${WANT_VAAPI}" "${VAAPI_IMAGE}"; then
+            build_vaapi=true
+            build_any=true
+          fi
+          if check_image "${WANT_OBS}" "${OBS_IMAGE}"; then
+            build_obs=true
+            build_any=true
+          fi
+
+          if [[ "${build_any}" == "true" && "${CAN_PUSH}" != "true" ]]; then
+            echo "ERROR: Modified CI Docker image cannot be published from a fork pull request." >&2
+            exit 1
+          fi
+
+          {
+            printf 'build_ffmpeg=%s\n' "${build_ffmpeg}"
+            printf 'build_vaapi=%s\n' "${build_vaapi}"
+            printf 'build_obs=%s\n' "${build_obs}"
+            printf 'build_any=%s\n' "${build_any}"
+          } >> "$GITHUB_OUTPUT"
+      - name: Set up Docker Buildx
+        if: steps.inspect.outputs.build_any == 'true'
+        uses: docker/setup-buildx-action@v3
+      - name: Build and push ci-ffmpeg-amd64
+        if: steps.inspect.outputs.build_ffmpeg == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/ci/Dockerfile
+          target: ci-ffmpeg
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.ffmpeg_image }}
+          cache-from: type=gha,scope=ci-ffmpeg-amd64
+          cache-to: type=gha,mode=max,scope=ci-ffmpeg-amd64
+      - name: Build and push ci-vaapi-amd64
+        if: steps.inspect.outputs.build_vaapi == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/ci/Dockerfile
+          target: ci-vaapi
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.vaapi_image }}
+          cache-from: |
+            type=gha,scope=ci-vaapi-amd64
+            type=gha,scope=ci-ffmpeg-amd64
+          cache-to: type=gha,mode=max,scope=ci-vaapi-amd64
+      - name: Build and push ci-obs-amd64
+        if: steps.inspect.outputs.build_obs == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/ci/Dockerfile
+          target: ci-obs
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.obs_image }}
+          cache-from: |
+            type=gha,scope=ci-obs-amd64
+            type=gha,scope=ci-ffmpeg-amd64
+          cache-to: type=gha,mode=max,scope=ci-obs-amd64
+
+  ci-images-arm64:
+    name: Prepare CI images (linux-arm64)
+    needs: changes
+    if: needs.changes.outputs.release_candidate == 'true' || (github.event_name == 'schedule' && needs.changes.outputs.publishable == 'true') || (github.event_name == 'workflow_dispatch' && inputs.publish_nightly) || needs.changes.outputs.semver_tag == 'true' || (github.event_name != 'schedule' && (needs.changes.outputs.ffmpeg == 'true' || needs.changes.outputs.ci == 'true'))
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      ffmpeg_image: ${{ steps.meta.outputs.ffmpeg_image }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            docker/ci
+            scripts
+      - name: Compute CI image metadata
+        id: meta
+        env:
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          tag="$(bash scripts/ci_image_tag.sh arm64)"
+          repo_lc="${GITHUB_REPOSITORY,,}"
+          ffmpeg_image="ghcr.io/${repo_lc}/ci-ffmpeg-arm64:${tag}"
+          can_push=false
+          if [[ "${GITHUB_EVENT_NAME}" != "pull_request" || "${PR_HEAD_REPO}" == "${GITHUB_REPOSITORY}" ]]; then
+            can_push=true
+          fi
+          {
+            printf 'tag=%s\n' "${tag}"
+            printf 'ffmpeg_image=%s\n' "${ffmpeg_image}"
+            printf 'can_push=%s\n' "${can_push}"
+          } >> "$GITHUB_OUTPUT"
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Check cached CI image in GHCR
+        id: inspect
+        env:
+          FFMPEG_IMAGE: ${{ steps.meta.outputs.ffmpeg_image }}
+          CAN_PUSH: ${{ steps.meta.outputs.can_push }}
+        run: |
+          if docker manifest inspect "${FFMPEG_IMAGE}" >/dev/null 2>&1; then
+            echo "GHCR cache hit: ${FFMPEG_IMAGE}"
+            echo "build_ffmpeg=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "GHCR cache miss: ${FFMPEG_IMAGE}"
+            if [[ "${CAN_PUSH}" != "true" ]]; then
+              echo "ERROR: Modified CI Docker image cannot be published from a fork pull request." >&2
+              exit 1
+            fi
+            echo "build_ffmpeg=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Set up Docker Buildx
+        if: steps.inspect.outputs.build_ffmpeg == 'true'
+        uses: docker/setup-buildx-action@v3
+      - name: Build and push ci-ffmpeg-arm64
+        if: steps.inspect.outputs.build_ffmpeg == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/ci/Dockerfile
+          target: ci-ffmpeg
+          platforms: linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.ffmpeg_image }}
+          cache-from: type=gha,scope=ci-ffmpeg-arm64
+          cache-to: type=gha,mode=max,scope=ci-ffmpeg-arm64
+
   swift-macos-arm64:
     name: Swift (vtremoted) macOS arm64
     needs: changes
     if: needs.changes.outputs.release_candidate == 'true' || (github.event_name == 'schedule' && needs.changes.outputs.publishable == 'true') || (github.event_name == 'workflow_dispatch' && inputs.publish_nightly) || needs.changes.outputs.semver_tag == 'true' || (github.event_name != 'schedule' && (needs.changes.outputs.vtremoted == 'true' || needs.changes.outputs.ci == 'true'))
     runs-on: macos-latest
     timeout-minutes: 15
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_ENV_HINTS: "1"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -191,9 +464,9 @@ jobs:
             vtremoted/.build
             ~/Library/Caches/org.swift.swiftpm
             ~/Library/org.swift.swiftpm
-          key: ${{ runner.os }}-swiftpm-${{ hashFiles('vtremoted/Package.swift', 'vtremoted/Package.resolved') }}
+          key: ${{ runner.os }}-swiftpm-macos-arm64-${{ hashFiles('vtremoted/Package.swift', 'vtremoted/Sources/**', 'vtremoted/Tests/**') }}
           restore-keys: |
-            ${{ runner.os }}-swiftpm-
+            ${{ runner.os }}-swiftpm-macos-arm64-
       - name: Install dependencies
         run: brew install lz4 zstd pkg-config
       - name: Build vtremoted
@@ -231,6 +504,10 @@ jobs:
     if: needs.changes.outputs.release_candidate == 'true' || (github.event_name == 'schedule' && needs.changes.outputs.publishable == 'true') || (github.event_name == 'workflow_dispatch' && inputs.publish_nightly) || needs.changes.outputs.semver_tag == 'true' || (github.event_name != 'schedule' && (needs.changes.outputs.vtremoted == 'true' || needs.changes.outputs.ci == 'true'))
     runs-on: macos-15-intel
     timeout-minutes: 15
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_ENV_HINTS: "1"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -242,7 +519,7 @@ jobs:
             vtremoted/.build
             ~/Library/Caches/org.swift.swiftpm
             ~/Library/org.swift.swiftpm
-          key: ${{ runner.os }}-swiftpm-macos-x86_64-${{ hashFiles('vtremoted/Package.swift', 'vtremoted/Package.resolved') }}
+          key: ${{ runner.os }}-swiftpm-macos-x86_64-${{ hashFiles('vtremoted/Package.swift', 'vtremoted/Sources/**', 'vtremoted/Tests/**') }}
           restore-keys: |
             ${{ runner.os }}-swiftpm-macos-x86_64-
       - name: Install dependencies
@@ -278,13 +555,18 @@ jobs:
 
   ffmpeg-build-linux:
     name: FFmpeg (linux-x86_64)
-    needs: changes
-    if: >-
-      (github.event_name != 'pull_request' ||
-      contains(fromJSON('["davelindo", "github-actions[bot]"]'), github.event.pull_request.user.login)) &&
-      (needs.changes.outputs.release_candidate == 'true' || (github.event_name == 'schedule' && needs.changes.outputs.publishable == 'true') || (github.event_name == 'workflow_dispatch' && inputs.publish_nightly) || needs.changes.outputs.semver_tag == 'true' || (github.event_name != 'schedule' && (needs.changes.outputs.ffmpeg == 'true' || needs.changes.outputs.ci == 'true')))
-    runs-on: videotoolbox-remote-runner
-    timeout-minutes: 45
+    needs: [changes, ci-images-amd64]
+    if: needs.changes.outputs.release_candidate == 'true' || (github.event_name == 'schedule' && needs.changes.outputs.publishable == 'true') || (github.event_name == 'workflow_dispatch' && inputs.publish_nightly) || needs.changes.outputs.semver_tag == 'true' || (github.event_name != 'schedule' && (needs.changes.outputs.ffmpeg == 'true' || needs.changes.outputs.ci == 'true'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ${{ needs.ci-images-amd64.outputs.ffmpeg_image }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
     env:
       FFMPEG_BUILD_LABEL: linux-x86_64
     steps:
@@ -297,48 +579,26 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install dependencies (Linux)
-        run: |
-          sudo bash scripts/ci_apt_install.sh build-essential yasm nasm pkg-config meson ninja-build cmake liblz4-dev libzstd-dev ccache \
-            libaom-dev libdav1d-dev \
-            libopus-dev libvorbis-dev libmp3lame-dev libx264-dev libx265-dev libvpx-dev \
-            libass-dev libfreetype6-dev libfontconfig1-dev libfribidi-dev libharfbuzz-dev \
-            libxml2-dev libzimg-dev libwebp-dev libsdl2-dev
-
-      - name: Build libvmaf (Linux)
-        run: |
-          git clone --depth=1 --branch v3.0.0 https://github.com/Netflix/vmaf.git
-          cd vmaf/libvmaf
-          meson setup build --buildtype release --prefix=/usr/local
-          ninja -C build
-          sudo ninja -C build install
-          sudo ldconfig
-
-      - name: Build SVT-AV1 (Linux)
-        run: |
-          git clone --depth=1 --branch v4.0.1 https://gitlab.com/AOMediaCodec/SVT-AV1.git
-          cmake -S SVT-AV1 -B svtav1-build -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_INSTALL_PREFIX="${RUNNER_TEMP}/vtremote-svtav1" \
-            -DCMAKE_INSTALL_LIBDIR=lib \
-            -DBUILD_SHARED_LIBS=OFF
-          ninja -C svtav1-build
-          ninja -C svtav1-build install
-
       - name: Cache ccache
         uses: actions/cache@v4
         with:
           path: .ccache
-          key: ccache-${{ runner.os }}-${{ env.FFMPEG_BUILD_LABEL }}-${{ github.sha }}
+          key: ccache-v2-${{ runner.os }}-${{ env.FFMPEG_BUILD_LABEL }}-${{ needs.ci-images-amd64.outputs.tag }}-${{ github.sha }}
           restore-keys: |
-            ccache-${{ runner.os }}-${{ env.FFMPEG_BUILD_LABEL }}-
+            ccache-v2-${{ runner.os }}-${{ env.FFMPEG_BUILD_LABEL }}-${{ needs.ci-images-amd64.outputs.tag }}-
+            ccache-v2-${{ runner.os }}-${{ env.FFMPEG_BUILD_LABEL }}-
 
       - name: Configure + build (Linux)
         run: |
           export CCACHE_DIR="${GITHUB_WORKSPACE}/.ccache"
+          export CCACHE_COMPILERCHECK=content
+          export CCACHE_NOHASHDIR=true
+          export CCACHE_SLOPPINESS=time_macros
+          export CCACHE_COMPRESSION=true
+          export CCACHE_COMPRESSIONLEVEL=1
           ccache -M 2G
           ccache -z
-          export PKG_CONFIG_PATH="${RUNNER_TEMP}/vtremote-svtav1/lib/pkgconfig:/usr/local/lib/pkgconfig:/usr/local/share/pkgconfig:${PKG_CONFIG_PATH}"
+          export PKG_CONFIG_PATH="/opt/vtremote-svtav1/lib/pkgconfig:/usr/local/lib/pkgconfig:/usr/local/share/pkgconfig:${PKG_CONFIG_PATH:-}"
           make build-ffmpeg FFMPEG_CONFIGURE_FLAGS="${FFMPEG_CONFIGURE_FLAGS} --cc=/usr/lib/ccache/gcc --cxx=/usr/lib/ccache/g++"
           bash scripts/check_ccache.sh
 
@@ -395,12 +655,20 @@ jobs:
             ffmpeg-${{ env.FFMPEG_BUILD_LABEL }}.tar.gz.sha256
 
   ffmpeg-build-linux-arm64:
-    # Native hosted build; the self-hosted x86_64 runner stays unchanged.
+    # Native hosted arm64 build using prebuilt Ubuntu 24.04 CI image.
     name: FFmpeg (linux-arm64)
-    needs: changes
+    needs: [changes, ci-images-arm64]
     if: needs.changes.outputs.release_candidate == 'true' || (github.event_name == 'schedule' && needs.changes.outputs.publishable == 'true') || (github.event_name == 'workflow_dispatch' && inputs.publish_nightly) || needs.changes.outputs.semver_tag == 'true' || (github.event_name != 'schedule' && (needs.changes.outputs.ffmpeg == 'true' || needs.changes.outputs.ci == 'true'))
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 45
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ${{ needs.ci-images-arm64.outputs.ffmpeg_image }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
     env:
       FFMPEG_BUILD_LABEL: linux-arm64
     steps:
@@ -413,48 +681,26 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install dependencies (Linux)
-        run: |
-          sudo bash scripts/ci_apt_install.sh build-essential yasm nasm pkg-config meson ninja-build cmake liblz4-dev libzstd-dev ccache \
-            libaom-dev libdav1d-dev \
-            libopus-dev libvorbis-dev libmp3lame-dev libx264-dev libx265-dev libvpx-dev \
-            libass-dev libfreetype6-dev libfontconfig1-dev libfribidi-dev libharfbuzz-dev \
-            libxml2-dev libzimg-dev libwebp-dev libsdl2-dev
-
-      - name: Build libvmaf (Linux)
-        run: |
-          git clone --depth=1 --branch v3.0.0 https://github.com/Netflix/vmaf.git
-          cd vmaf/libvmaf
-          meson setup build --buildtype release --prefix=/usr/local
-          ninja -C build
-          sudo ninja -C build install
-          sudo ldconfig
-
-      - name: Build SVT-AV1 (Linux)
-        run: |
-          git clone --depth=1 --branch v4.0.1 https://gitlab.com/AOMediaCodec/SVT-AV1.git
-          cmake -S SVT-AV1 -B svtav1-build -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_INSTALL_PREFIX="${RUNNER_TEMP}/vtremote-svtav1" \
-            -DCMAKE_INSTALL_LIBDIR=lib \
-            -DBUILD_SHARED_LIBS=OFF
-          ninja -C svtav1-build
-          ninja -C svtav1-build install
-
       - name: Cache ccache
         uses: actions/cache@v4
         with:
           path: .ccache
-          key: ccache-${{ runner.os }}-${{ env.FFMPEG_BUILD_LABEL }}-${{ github.sha }}
+          key: ccache-v2-${{ runner.os }}-${{ env.FFMPEG_BUILD_LABEL }}-${{ needs.ci-images-arm64.outputs.tag }}-${{ github.sha }}
           restore-keys: |
-            ccache-${{ runner.os }}-${{ env.FFMPEG_BUILD_LABEL }}-
+            ccache-v2-${{ runner.os }}-${{ env.FFMPEG_BUILD_LABEL }}-${{ needs.ci-images-arm64.outputs.tag }}-
+            ccache-v2-${{ runner.os }}-${{ env.FFMPEG_BUILD_LABEL }}-
 
       - name: Configure + build (Linux)
         run: |
           export CCACHE_DIR="${GITHUB_WORKSPACE}/.ccache"
+          export CCACHE_COMPILERCHECK=content
+          export CCACHE_NOHASHDIR=true
+          export CCACHE_SLOPPINESS=time_macros
+          export CCACHE_COMPRESSION=true
+          export CCACHE_COMPRESSIONLEVEL=1
           ccache -M 2G
           ccache -z
-          export PKG_CONFIG_PATH="${RUNNER_TEMP}/vtremote-svtav1/lib/pkgconfig:/usr/local/lib/pkgconfig:/usr/local/share/pkgconfig:${PKG_CONFIG_PATH}"
+          export PKG_CONFIG_PATH="/opt/vtremote-svtav1/lib/pkgconfig:/usr/local/lib/pkgconfig:/usr/local/share/pkgconfig:${PKG_CONFIG_PATH:-}"
           make build-ffmpeg FFMPEG_CONFIGURE_FLAGS="${FFMPEG_CONFIGURE_FLAGS} --cc=/usr/lib/ccache/gcc --cxx=/usr/lib/ccache/g++"
           bash scripts/check_ccache.sh
 
@@ -516,6 +762,10 @@ jobs:
     if: needs.changes.outputs.release_candidate == 'true' || (github.event_name == 'schedule' && needs.changes.outputs.publishable == 'true') || (github.event_name == 'workflow_dispatch' && inputs.publish_nightly) || needs.changes.outputs.semver_tag == 'true' || (github.event_name != 'schedule' && (needs.changes.outputs.ffmpeg == 'true' || needs.changes.outputs.ci == 'true'))
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_ENV_HINTS: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -534,6 +784,18 @@ jobs:
       - name: Install dependencies (macOS)
         if: runner.os == 'macOS'
         run: brew install lz4 zstd libvmaf aom dav1d svt-av1 pkg-config yasm nasm ccache opus libvorbis lame x264 x265 libvpx libass freetype fontconfig fribidi harfbuzz libxml2 zimg webp sdl2
+
+      - name: Compute ccache toolchain key (macOS)
+        id: toolchain_macos
+        if: runner.os == 'macOS'
+        run: |
+          digest="$({
+            xcrun clang --version
+            xcrun --sdk macosx --show-sdk-version
+            brew list --versions lz4 zstd libvmaf aom dav1d svt-av1 opus libvorbis lame x264 x265 libvpx libass freetype fontconfig fribidi harfbuzz libxml2 zimg webp sdl2
+            printf '%s\n' "${FFMPEG_CONFIGURE_FLAGS}"
+          } | shasum -a 256 | awk '{print substr($1, 1, 16)}')"
+          printf 'hash=%s\n' "${digest}" >> "$GITHUB_OUTPUT"
 
       - name: Install dependencies (Windows/MSYS2)
         if: runner.os == 'Windows'
@@ -571,18 +833,36 @@ jobs:
             mingw-w64-ucrt-x86_64-libwebp
             mingw-w64-ucrt-x86_64-SDL2
 
+      - name: Compute ccache toolchain key (Windows/MSYS2)
+        id: toolchain_windows
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          digest="$({
+            gcc --version
+            pacman -Q | sort
+            printf '%s\n' "${FFMPEG_CONFIGURE_FLAGS}"
+          } | sha256sum | awk '{print substr($1, 1, 16)}')"
+          printf 'hash=%s\n' "${digest}" >> "$GITHUB_OUTPUT"
+
       - name: Cache ccache
         uses: actions/cache@v4
         with:
           path: .ccache
-          key: ccache-${{ runner.os }}-${{ matrix.label }}-${{ github.sha }}
+          key: ccache-v2-${{ runner.os }}-${{ matrix.label }}-${{ steps.toolchain_macos.outputs.hash }}${{ steps.toolchain_windows.outputs.hash }}-${{ github.sha }}
           restore-keys: |
-            ccache-${{ runner.os }}-${{ matrix.label }}-
+            ccache-v2-${{ runner.os }}-${{ matrix.label }}-${{ steps.toolchain_macos.outputs.hash }}${{ steps.toolchain_windows.outputs.hash }}-
+            ccache-v2-${{ runner.os }}-${{ matrix.label }}-
 
       - name: Configure + build (macOS)
         if: runner.os == 'macOS'
         run: |
           export CCACHE_DIR="${GITHUB_WORKSPACE}/.ccache"
+          export CCACHE_COMPILERCHECK=content
+          export CCACHE_NOHASHDIR=true
+          export CCACHE_SLOPPINESS=time_macros
+          export CCACHE_COMPRESSION=true
+          export CCACHE_COMPRESSIONLEVEL=1
           export PATH="$(dirname "$(xcrun -f clang)"):$PATH"
           ccache -M 2G
           ccache -z
@@ -642,6 +922,11 @@ jobs:
         run: |
           pkg-config --modversion x264
           export CCACHE_DIR="${GITHUB_WORKSPACE}/.ccache"
+          export CCACHE_COMPILERCHECK=content
+          export CCACHE_NOHASHDIR=true
+          export CCACHE_SLOPPINESS=time_macros
+          export CCACHE_COMPRESSION=true
+          export CCACHE_COMPRESSIONLEVEL=1
           ccache -M 2G
           ccache -z
           make build-ffmpeg FFMPEG_CONFIGURE_FLAGS="${FFMPEG_CONFIGURE_FLAGS} --cc=/ucrt64/lib/ccache/bin/gcc --cxx=/ucrt64/lib/ccache/bin/g++"
@@ -691,50 +976,32 @@ jobs:
 
   vaapi-driver-linux:
     name: VA-API driver (linux-x86_64)
-    needs: changes
+    needs: [changes, ci-images-amd64]
     if: needs.changes.outputs.release_candidate == 'true' || (github.event_name == 'schedule' && needs.changes.outputs.publishable == 'true') || (github.event_name == 'workflow_dispatch' && inputs.publish_nightly) || needs.changes.outputs.semver_tag == 'true' || (github.event_name != 'schedule' && (needs.changes.outputs.vaapi_driver == 'true' || needs.changes.outputs.ci == 'true'))
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ${{ needs.ci-images-amd64.outputs.vaapi_image }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    env:
+      CTEST_PARALLEL_LEVEL: "4"
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           fetch-tags: true
           persist-credentials: false
-      - name: Install build and test dependencies
-        run: |
-          sudo bash scripts/ci_apt_install.sh \
-            build-essential cmake pkg-config python3 ffmpeg git binutils curl \
-            meson ninja-build libdrm-dev libx11-dev libxext-dev libxfixes-dev \
-            libx11-xcb-dev libxcb1-dev libxcb-dri3-dev \
-            liblz4-dev libzstd-dev ca-certificates
-      - name: Install libva 2.22
-        run: |
-          curl -fL --retry 3 -o /tmp/libva.tar.gz \
-            https://github.com/intel/libva/archive/refs/tags/2.22.0.tar.gz
-          echo "467c418c2640a178c6baad5be2e00d569842123763b80507721ab87eb7af8735  /tmp/libva.tar.gz" \
-            | sha256sum -c -
-          tar -xzf /tmp/libva.tar.gz -C /tmp
-          meson setup /tmp/libva-build /tmp/libva-2.22.0 \
-            --prefix=/usr/local --libdir=lib \
-            -Dwith_x11=yes -Dwith_glx=no -Dwith_wayland=no -Denable_docs=false
-          sudo ninja -C /tmp/libva-build install
-          sudo ldconfig
-          echo "PKG_CONFIG_PATH=/usr/local/lib/pkgconfig" >> "$GITHUB_ENV"
       - name: Verify VA-API baseline
         run: |
           test "$(uname -m)" = x86_64
           pkg-config --atleast-version=1.22 libva
-      - name: Prepare Plex FFmpeg headers
-        run: |
-          curl -fL --retry 3 -o /tmp/ffmpeg.tar.xz \
-            https://ffmpeg.org/releases/ffmpeg-6.1.1.tar.xz
-          echo "8684f4b00f94b85461884c3719382f1261f0d9eb3d59640a1f4ac0873616f968  /tmp/ffmpeg.tar.xz" \
-            | sha256sum -c -
-          tar -xJf /tmp/ffmpeg.tar.xz -C /tmp
-          cd /tmp/ffmpeg-6.1.1
-          ./configure --disable-everything --disable-x86asm --disable-doc --enable-bsf=h264_metadata
-          make libavutil/ffversion.h
+          test -f "${VTREMOTE_PLEX_FFMPEG_SOURCE_DIR}/libavutil/avconfig.h"
+          test -f "${VTREMOTE_PLEX_FFMPEG_SOURCE_DIR}/libavutil/ffversion.h"
       - name: Build, test, and package
         run: |
           case "${GITHUB_REF:-}" in
@@ -759,7 +1026,7 @@ jobs:
           (cd vaapi-driver/build-sanitized && \
             ASAN_OPTIONS=detect_leaks=1 ctest --output-on-failure)
           make package-vaapi-driver VTREMOTE_VERSION="$version" \
-            VTREMOTE_PLEX_FFMPEG_SOURCE_DIR=/tmp/ffmpeg-6.1.1
+            VTREMOTE_PLEX_FFMPEG_SOURCE_DIR="${VTREMOTE_PLEX_FFMPEG_SOURCE_DIR}"
           VERSION="$version" vaapi-driver/scripts/package-source.sh
           test -s "vaapi-driver/dist/vtremote-vaapi-${version}-source.tar.gz"
       - name: Smoke packaged VA-API artifact
@@ -779,14 +1046,44 @@ jobs:
             vaapi-driver/dist/vtremote-vaapi-*-source.tar.gz
             vaapi-driver/dist/vtremote-vaapi-*-source.tar.gz.sha256
 
+  plex-docker:
+    name: Plex Docker image
+    needs: changes
+    if: github.event_name != 'schedule' && (needs.changes.outputs.vaapi_driver == 'true' || needs.changes.outputs.ci == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Build Plex image (cache check)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: vaapi-driver/docker/Dockerfile.plex
+          platforms: linux/amd64
+          push: false
+          build-args: |
+            VTREMOTE_VERSION=ci
+          cache-from: type=gha,scope=plex-docker
+          cache-to: type=gha,mode=max,scope=plex-docker
+
   obs-plugin:
     name: OBS plugin tests (Linux)
-    needs: changes
-    if: >-
-      (github.event_name != 'pull_request' ||
-      contains(fromJSON('["davelindo", "github-actions[bot]"]'), github.event.pull_request.user.login)) &&
-      (needs.changes.outputs.release_candidate == 'true' || (github.event_name == 'workflow_dispatch' && inputs.publish_nightly) || needs.changes.outputs.semver_tag == 'true' || (github.event_name != 'schedule' && (needs.changes.outputs.obs_plugin == 'true' || needs.changes.outputs.ci == 'true')))
-    runs-on: videotoolbox-remote-runner
+    needs: [changes, ci-images-amd64]
+    if: needs.changes.outputs.release_candidate == 'true' || (github.event_name == 'workflow_dispatch' && inputs.publish_nightly) || needs.changes.outputs.semver_tag == 'true' || (github.event_name != 'schedule' && (needs.changes.outputs.obs_plugin == 'true' || needs.changes.outputs.ci == 'true'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ${{ needs.ci-images-amd64.outputs.obs_image }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Check runner platform
         run: |
@@ -796,9 +1093,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Install dependencies
-        run: |
-          sudo bash scripts/ci_apt_install.sh build-essential cmake pkg-config liblz4-dev libzstd-dev libobs-dev python3 xvfb xauth
       - name: Run OBS plugin tests
         run: |
           make test-obs-plugin
@@ -914,10 +1208,18 @@ jobs:
 
   verify-published-linux-arm64:
     name: Verify published FFmpeg (linux-arm64)
-    needs: [changes, publish-assets]
+    needs: [changes, ci-images-arm64, publish-assets]
     if: github.event_name != 'pull_request' && ((github.event_name == 'schedule' && needs.changes.outputs.publishable == 'true') || (github.event_name == 'workflow_dispatch' && inputs.publish_nightly) || needs.changes.outputs.semver_tag == 'true')
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ${{ needs.ci-images-arm64.outputs.ffmpeg_image }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Check runner platform
         run: |
@@ -926,23 +1228,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Install dependencies (Linux)
-        run: |
-          sudo bash scripts/ci_apt_install.sh build-essential yasm nasm pkg-config meson ninja-build cmake gh liblz4-dev libzstd-dev ccache \
-            libaom-dev libdav1d-dev \
-            libopus-dev libvorbis-dev libmp3lame-dev libx264-dev libx265-dev libvpx-dev \
-            libass-dev libfreetype6-dev libfontconfig1-dev libfribidi-dev libharfbuzz-dev \
-            libxml2-dev libzimg-dev libwebp-dev libsdl2-dev
-
-      - name: Build libvmaf (Linux)
-        run: |
-          git clone --depth=1 --branch v3.0.0 https://github.com/Netflix/vmaf.git
-          cd vmaf/libvmaf
-          meson setup build --buildtype release --prefix=/usr/local
-          ninja -C build
-          sudo ninja -C build install
-          sudo ldconfig
-
       - name: Download and verify published arm64 archive
         env:
           GH_TOKEN: ${{ github.token }}

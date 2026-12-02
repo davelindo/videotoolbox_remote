@@ -1,0 +1,24 @@
+# Exclude version control, local build outputs, caches, and generated site files
+# from Docker build contexts by default. Per-Dockerfile .dockerignore files
+# (such as vaapi-driver/docker/Dockerfile.plex.dockerignore and
+# docker/ci/Dockerfile.dockerignore) narrow each image context further.
+.git
+.github
+.ccache
+.DS_Store
+**/__pycache__
+**/*.pyc
+**/*.o
+**/*.a
+**/*.so
+**/*.tar.gz
+**/*.sha256
+dist
+release_assets
+release_flat
+sync_manifest
+docs/_site
+vaapi-driver/build*
+vaapi-driver/dist
+vtremoted/.build
+vtremote-inflight.json

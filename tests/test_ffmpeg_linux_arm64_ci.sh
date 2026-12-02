@@ -5,7 +5,7 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "${script_dir}/.." && pwd)"
 
 # Keep this wiring test dependency-free so it also runs in the changes job.
-python3 - "${1:-${repo_root}/.github/workflows/ci.yml}" "${2:-${repo_root}/.github/workflows/promote-ffmpeg-sync.yml}" <<'PY'
+python3 - "${1:-${repo_root}/.github/workflows/ci.yml}" "${2:-${repo_root}/.github/workflows/promote-ffmpeg-sync.yml}" "${3:-${repo_root}/docker/ci/Dockerfile}" <<'PY'
 import hashlib
 import os
 from pathlib import Path
@@ -17,6 +17,7 @@ import tarfile
 import tempfile
 
 workflow = Path(sys.argv[1]).read_text()
+ci_dockerfile = Path(sys.argv[3]).read_text()
 
 def job(name):
     match = re.search(r"^  " + re.escape(name) + r":\n(.*?)(?=^  [\w-]+:\n|\Z)", workflow, re.M | re.S)
@@ -31,21 +32,30 @@ x86 = job("ffmpeg-build-linux")
 hosted = job("ffmpeg-build")
 publish = job("publish-assets")
 published = job("verify-published-linux-arm64")
+arm_img = job("ci-images-arm64")
+amd_img = job("ci-images-amd64")
 require(arm, "runs-on: ubuntu-24.04-arm")
 require(arm, "FFMPEG_BUILD_LABEL: linux-arm64")
-require(x86, "runs-on: videotoolbox-remote-runner")
-require(x86, "github.event.pull_request.user.login")
+require(arm, "image: ${{ needs.ci-images-arm64.outputs.ffmpeg_image }}")
+require(x86, "runs-on: ubuntu-24.04")
+require(x86, "image: ${{ needs.ci-images-amd64.outputs.ffmpeg_image }}")
+require(arm_img, "runs-on: ubuntu-24.04-arm")
+require(amd_img, "runs-on: ubuntu-24.04")
+require(arm_img, "github.event.pull_request.head.repo.full_name")
+require(amd_img, "github.event.pull_request.head.repo.full_name")
 assert "github.event.pull_request.user.login" not in arm, "hosted arm64 PRs must not require the self-hosted author allowlist"
 
 # The new platform must run for the same PR, tag, nightly and sync events as
 # the existing hosted FFmpeg platforms.
 condition = lambda block: re.search(r"^    if: (.+)$", block, re.M).group(1)
 assert condition(arm) == condition(hosted), "arm64 event gating differs from hosted FFmpeg builds"
+assert condition(x86) == condition(hosted), "x86_64 event gating differs from hosted FFmpeg builds"
 needs = re.search(r"^    needs: \[([^\]]+)\]$", publish, re.M).group(1)
 assert "ffmpeg-build-linux-arm64" in [item.strip() for item in needs.split(",")], "release publication must wait for arm64 artifacts"
 
 require(published, "runs-on: ubuntu-24.04-arm")
-require(published, "needs: [changes, publish-assets]")
+require(published, "needs: [changes, ci-images-arm64, publish-assets]")
+require(published, "image: ${{ needs.ci-images-arm64.outputs.ffmpeg_image }}")
 assert condition(published) == condition(publish), "published-asset verification must follow release event gating"
 for value in [
     'gh release download "${release_tag}"',
@@ -91,9 +101,6 @@ for runner_os, runner_arch, succeeds in [("Linux", "ARM64", True), ("Linux", "X6
 
 for value in [
     "make build-ffmpeg",
-    "Build libvmaf (Linux)",
-    "Build SVT-AV1 (Linux)",
-    "-DBUILD_SHARED_LIBS=OFF",
     "h264_videotoolbox_remote",
     "hevc_videotoolbox_remote",
     "vtremote_transcode",
@@ -107,6 +114,16 @@ for value in [
     "persist-credentials: false",
 ]:
     require(arm, value)
+
+for value in [
+    "FROM base AS ci-ffmpeg",
+    "Netflix/vmaf.git",
+    "AOMediaCodec/SVT-AV1.git",
+    "-DBUILD_SHARED_LIBS=OFF",
+    "-DSVT_AV1_LTO=OFF",
+]:
+    require(ci_dockerfile, value)
+
 # Exercise the real packaging/flattening shell steps with small binary fixtures.
 # This validates archive names, contents and both checksum publication paths
 # without pretending these fixtures are a compiled Linux client.
