@@ -599,7 +599,8 @@ jobs:
           ccache -M 2G
           ccache -z
           export PKG_CONFIG_PATH="/opt/vtremote-svtav1/lib/pkgconfig:/usr/local/lib/pkgconfig:/usr/local/share/pkgconfig:${PKG_CONFIG_PATH:-}"
-          make build-ffmpeg FFMPEG_CONFIGURE_FLAGS="${FFMPEG_CONFIGURE_FLAGS} --cc=/usr/lib/ccache/gcc --cxx=/usr/lib/ccache/g++"
+          make build-ffmpeg FFMPEG_CONFIGURE_FLAGS="${FFMPEG_CONFIGURE_FLAGS} --cc=/usr/lib/ccache/gcc --cxx=/usr/lib/ccache/g++" \
+            || { test -f ffmpeg/ffbuild/config.log && tail -n 60 ffmpeg/ffbuild/config.log >&2; exit 1; }
           bash scripts/check_ccache.sh
 
       - name: Verify quality metrics filters (Linux)
@@ -701,7 +702,8 @@ jobs:
           ccache -M 2G
           ccache -z
           export PKG_CONFIG_PATH="/opt/vtremote-svtav1/lib/pkgconfig:/usr/local/lib/pkgconfig:/usr/local/share/pkgconfig:${PKG_CONFIG_PATH:-}"
-          make build-ffmpeg FFMPEG_CONFIGURE_FLAGS="${FFMPEG_CONFIGURE_FLAGS} --cc=/usr/lib/ccache/gcc --cxx=/usr/lib/ccache/g++"
+          make build-ffmpeg FFMPEG_CONFIGURE_FLAGS="${FFMPEG_CONFIGURE_FLAGS} --cc=/usr/lib/ccache/gcc --cxx=/usr/lib/ccache/g++" \
+            || { test -f ffmpeg/ffbuild/config.log && tail -n 60 ffmpeg/ffbuild/config.log >&2; exit 1; }
           bash scripts/check_ccache.sh
 
       - name: Verify quality metrics filters (Linux)

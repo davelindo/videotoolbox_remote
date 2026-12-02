@@ -69,6 +69,7 @@ assert "--mount=type=cache,target=/var/cache/apt" in ci_df
 assert "-DSVT_AV1_LTO=OFF" in ci_df
 assert "-DBUILD_APPS=OFF" in ci_df
 assert "-DBUILD_SHARED_LIBS=OFF" in ci_df
+assert "svt_av1_enc_init_handle" in ci_df, "ci-ffmpeg image should link-probe static SvtAv1Enc"
 assert "!docker/ci/Dockerfile" in ci_ignore
 assert "!scripts/ci_apt_install.sh" in ci_ignore
 

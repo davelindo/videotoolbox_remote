@@ -53,10 +53,18 @@ RUN git clone --depth=1 --branch "v${SVT_AV1_VERSION}" https://gitlab.com/AOMedi
 
 ENV PKG_CONFIG_PATH="/opt/vtremote-svtav1/lib/pkgconfig:/usr/local/lib/pkgconfig:/usr/local/share/pkgconfig"
 
-RUN pkg-config --modversion libvmaf SvtAv1Enc \
+# Static-only libSvtAv1Enc.a needs its private math/pthread deps in Libs so
+# FFmpeg's non-static pkg-config probe links cleanly when SVT_AV1_LTO=OFF.
+RUN awk '/^Libs\.private:/ { priv = substr($0, index($0, ":") + 1); next } /^Libs:/ { libs = $0; next } { print } END { extra = priv; if (extra !~ /(^|[ \t])-lm([ \t]|$)/) extra = extra " -lm"; if (extra !~ /(^|[ \t])-l?pthread([ \t]|$)/) extra = extra " -lpthread"; print libs extra }' \
+        /opt/vtremote-svtav1/lib/pkgconfig/SvtAv1Enc.pc > /tmp/SvtAv1Enc.pc.tmp \
+    && mv /tmp/SvtAv1Enc.pc.tmp /opt/vtremote-svtav1/lib/pkgconfig/SvtAv1Enc.pc \
+    && pkg-config --modversion libvmaf SvtAv1Enc \
     && test -f /opt/vtremote-svtav1/lib/libSvtAv1Enc.a \
     && ! ls /opt/vtremote-svtav1/lib/libSvtAv1Enc.so* >/dev/null 2>&1 \
     && ! readelf -S /opt/vtremote-svtav1/lib/libSvtAv1Enc.a | grep -q '\.gnu\.lto' \
+    && printf '#include <EbSvtAv1Enc.h>\nint main(void) { return (int)(long)svt_av1_enc_init_handle; }\n' \
+        | gcc -x c - $(pkg-config --cflags --libs SvtAv1Enc) -o /tmp/svt_probe \
+    && rm -f /tmp/svt_probe \
     && test -x /usr/lib/ccache/gcc \
     && test -x /usr/lib/ccache/g++
 
