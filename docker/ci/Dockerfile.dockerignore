@@ -1,0 +1,6 @@
+# Strict allowlist context for docker/ci/Dockerfile.
+*
+!docker/ci/Dockerfile
+!scripts/ci_apt_install.sh
+!scripts/ci-apt
+!scripts/ci-apt/**

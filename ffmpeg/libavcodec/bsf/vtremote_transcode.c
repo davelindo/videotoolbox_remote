@@ -16,6 +16,7 @@
 #include <ws2tcpip.h>
 #else
 #include <netdb.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -160,6 +161,9 @@ typedef struct VTRemoteTranscodeContext {
 
 static void configure_socket_buffers(int fd) {
     vtremote_disable_sigpipe(fd);
+
+    int nodelay = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, VTR_SOCKOPT_ARG &nodelay, sizeof(nodelay));
 
     int bufsize = 16 * 1024 * 1024;
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, VTR_SOCKOPT_ARG &bufsize, sizeof(bufsize));

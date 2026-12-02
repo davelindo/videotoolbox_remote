@@ -1,0 +1,19 @@
+# Strict allowlist context for vaapi-driver/docker/Dockerfile.plex.
+# Avoids uploading .git and the vendored ffmpeg tree on every Plex image build.
+*
+!scripts/ci_apt_install.sh
+!scripts/ci-apt/noble-amd64.list
+!vaapi-driver/CMakeLists.txt
+!vaapi-driver/cmake
+!vaapi-driver/cmake/**
+!vaapi-driver/include
+!vaapi-driver/include/**
+!vaapi-driver/src
+!vaapi-driver/src/**
+!vaapi-driver/tools
+!vaapi-driver/tools/**
+!vaapi-driver/docker/55-vtremote-plex-transcoder
+!ffmpeg/libavcodec/bsf/vtremote_transcode.c
+!ffmpeg/libavcodec/vtremote_proto.c
+!ffmpeg/libavcodec/vtremote_proto.h
+!ffmpeg/libavcodec/vtremote_sock.h

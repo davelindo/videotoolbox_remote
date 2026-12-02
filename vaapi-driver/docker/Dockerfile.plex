@@ -8,14 +8,15 @@ ARG LIBVA_VERSION=2.22.0
 ARG LIBVA_SHA256=467c418c2640a178c6baad5be2e00d569842123763b80507721ab87eb7af8735
 ARG PLEX_FFMPEG_VERSION=6.1.1
 ARG PLEX_FFMPEG_SHA256=8684f4b00f94b85461884c3719382f1261f0d9eb3d59640a1f4ac0873616f968
-COPY scripts/ci_apt_install.sh /tmp/vtremote-apt/
-COPY scripts/ci-apt/noble-amd64.list /tmp/vtremote-apt/ci-apt/
-RUN DEBIAN_FRONTEND=noninteractive \
-    bash /tmp/vtremote-apt/ci_apt_install.sh --no-install-recommends \
+RUN --mount=type=bind,source=scripts/ci_apt_install.sh,target=/tmp/vtremote-apt/ci_apt_install.sh,readonly \
+    --mount=type=bind,source=scripts/ci-apt/noble-amd64.list,target=/tmp/vtremote-apt/ci-apt/noble-amd64.list,readonly \
+    --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean \
+    && bash /tmp/vtremote-apt/ci_apt_install.sh \
         build-essential cmake pkg-config python3 curl ca-certificates \
         meson ninja-build libdrm-dev libx11-dev libxext-dev libxfixes-dev \
-        libx11-xcb-dev libxcb1-dev libxcb-dri3-dev liblz4-dev libzstd-dev \
-    && rm -rf /tmp/vtremote-apt /var/lib/apt/lists/*
+        libx11-xcb-dev libxcb1-dev libxcb-dri3-dev liblz4-dev libzstd-dev
 RUN curl -fL --retry 3 -o /tmp/libva.tar.gz \
         "https://github.com/intel/libva/archive/refs/tags/${LIBVA_VERSION}.tar.gz" \
     && echo "${LIBVA_SHA256}  /tmp/libva.tar.gz" | sha256sum -c - \
@@ -34,8 +35,14 @@ RUN curl -fL --retry 3 -o /tmp/ffmpeg.tar.xz \
     && make libavutil/ffversion.h \
     && rm /tmp/ffmpeg.tar.xz
 WORKDIR /src
-COPY . .
-RUN PKG_CONFIG_PATH=/usr/local/lib/pkgconfig cmake -S vaapi-driver -B build \
+COPY vaapi-driver/CMakeLists.txt vaapi-driver/
+COPY vaapi-driver/cmake vaapi-driver/cmake
+COPY vaapi-driver/include vaapi-driver/include
+COPY vaapi-driver/src vaapi-driver/src
+COPY vaapi-driver/tools vaapi-driver/tools
+COPY ffmpeg/libavcodec/bsf/vtremote_transcode.c ffmpeg/libavcodec/bsf/
+COPY ffmpeg/libavcodec/vtremote_proto.c ffmpeg/libavcodec/vtremote_proto.h ffmpeg/libavcodec/vtremote_sock.h ffmpeg/libavcodec/
+RUN PKG_CONFIG_PATH=/usr/local/lib/pkgconfig cmake -S vaapi-driver -B build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX=/opt/vtremote-vaapi \
         -DVTREMOTE_VERSION="${VTREMOTE_VERSION}" \
@@ -47,15 +54,15 @@ RUN PKG_CONFIG_PATH=/usr/local/lib/pkgconfig cmake -S vaapi-driver -B build \
     && cmake --install build
 
 FROM --platform=${VTREMOTE_BUILD_PLATFORM} ${PLEX_BASE}
-COPY scripts/ci_apt_install.sh /tmp/vtremote-apt/
-COPY scripts/ci-apt/noble-amd64.list /tmp/vtremote-apt/ci-apt/
-RUN DEBIAN_FRONTEND=noninteractive \
-    bash /tmp/vtremote-apt/ci_apt_install.sh --no-install-recommends \
-        liblz4-1 libzstd1 \
-    && rm -rf /tmp/vtremote-apt /var/lib/apt/lists/*
+RUN --mount=type=bind,source=scripts/ci_apt_install.sh,target=/tmp/vtremote-apt/ci_apt_install.sh,readonly \
+    --mount=type=bind,source=scripts/ci-apt/noble-amd64.list,target=/tmp/vtremote-apt/ci-apt/noble-amd64.list,readonly \
+    --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean \
+    && bash /tmp/vtremote-apt/ci_apt_install.sh \
+        liblz4-1 libzstd1
 COPY --from=vtremote-builder /opt/vtremote-vaapi /opt/vtremote-vaapi
-COPY vaapi-driver/docker/55-vtremote-plex-transcoder /etc/cont-init.d/55-vtremote-plex-transcoder
-RUN chmod 0755 /etc/cont-init.d/55-vtremote-plex-transcoder
+COPY --chmod=0755 vaapi-driver/docker/55-vtremote-plex-transcoder /etc/cont-init.d/55-vtremote-plex-transcoder
 ENV VTREMOTE_PLEX_REMOTE_TRANSCODE=1 \
     VTREMOTE_PLEX_BSF_LIBRARY=/opt/vtremote-vaapi/lib/vtremote-plex-bsf.so \
     VTREMOTE_PLEX_AUDIT_FILE=/dev/shm/plex/vtremote-plex-wrapper.log \

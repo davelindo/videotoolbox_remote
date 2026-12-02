@@ -11,8 +11,12 @@ fi
 ci_apt_source_parts="$(mktemp -d)"
 trap 'rmdir "$ci_apt_source_parts"' EXIT
 
+export DEBIAN_FRONTEND=noninteractive
+
 # Supply repository configuration to apt without changing the runner's sources.
 ci_apt_options=(-o "Dir::Etc::sourcelist=$ci_apt_sources"
-                -o "Dir::Etc::sourceparts=$ci_apt_source_parts" -o Acquire::Retries=3)
+                -o "Dir::Etc::sourceparts=$ci_apt_source_parts"
+                -o Acquire::Retries=3
+                -o Dpkg::Options::=--force-unsafe-io)
 apt-get "${ci_apt_options[@]}" update
-apt-get "${ci_apt_options[@]}" install -y "$@"
+apt-get "${ci_apt_options[@]}" install -y --no-install-recommends "$@"
