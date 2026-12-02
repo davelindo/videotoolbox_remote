@@ -15,6 +15,7 @@
 #else
 #include <sys/socket.h>
 #include <netdb.h>
+#include <netinet/tcp.h>
 #include <unistd.h>
 #include <sys/time.h>
 #include <poll.h>
@@ -89,6 +90,10 @@ static int vtremote_sock_errno(void)
 static void configure_socket_buffers(int fd)
 {
     vtremote_disable_sigpipe(fd);
+
+    /* Disable Nagle's algorithm for lower latency */
+    int nodelay = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, VTR_SOCKOPT_ARG &nodelay, sizeof(nodelay));
 
     /* 16MB buffers to sustain multi-gigabit links */
     int bufsize = 16 * 1024 * 1024;

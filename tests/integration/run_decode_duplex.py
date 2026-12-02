@@ -12,15 +12,17 @@ from run_transport_regressions import ROOT, message, read_message, string
 def run(probe, fault):
     # Large padded frames must tolerate shared-runner scheduling delays.
     timeout_ms = 3000
+    started = time.monotonic()
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
-        listener.settimeout(10)
+        listener.settimeout(15)
         port = listener.getsockname()[1]
 
         def serve():
             with listener.accept()[0] as peer:
-                peer.settimeout(10)
+                peer.settimeout(15)
+                peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 peer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
                 peer.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
                 assert read_message(peer)[0] == 1
@@ -67,14 +69,14 @@ def run(probe, fault):
                 ],
                 capture_output=True,
                 text=True,
-                timeout=20,
+                timeout=30,
             )
             try:
                 future.result()
             except Exception as error:
                 raise AssertionError(f"decoder duplex fault={fault}: {result.stderr}{result.stdout}") from error
             assert result.returncode == 0, result.stderr + result.stdout
-        print(f"PASS decoder duplex fault={fault}")
+        print(f"PASS decoder duplex fault={fault} ({time.monotonic() - started:.2f}s)", flush=True)
 
 
 if __name__ == "__main__":
