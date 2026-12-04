@@ -7,6 +7,11 @@ The non-version `nightly` tag is intentionally excluded.
 
 ## [Unreleased]
 
+## [v0.10.33] - 2026-12-04
+
+### Changed
+- Rebased the vendored `ffmpeg/` subtree to upstream `master` snapshot `af5109d99cc4` (from `979c397ce79b`).
+
 ## [v0.10.32] - 2026-12-03
 
 ### Changed

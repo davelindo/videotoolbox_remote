@@ -564,7 +564,7 @@ fate-mov-vfr: CMD = md5 -filter_complex testsrc=size=2x2:duration=1,setpts=N*N:s
 FATE_MOV_FFMPEG-$(call TRANSCODE, DFPWM, MOV, LAVFI_INDEV SINE_FILTER ATRIM_FILTER PCM_S16LE_DECODER ARESAMPLE_FILTER) += fate-mov-dfpwm-last-packet
 fate-mov-dfpwm-last-packet: CMD = transcode lavfi "sine=r=48000,atrim=end_sample=85" mov "-auto_conversion_filters -c:a dfpwm -movie_timescale 48000" "-c copy"
 fate-mov-vfr: CMP = oneline
-fate-mov-vfr: REF = 54167f70fb0c2d164587b6af1aad9623
+fate-mov-vfr: REF = d9879ba6d2a4764aca8387bde1a2870c
 
 # The QuickTime user data list has to carry the composer atom the demuxer
 # already reads: without it a mov to mov remux dropped the tag.
@@ -574,28 +574,43 @@ fate-mov-composer-metadata: CMD = transcode wav ./tests/data/asynth-44100-2.wav 
     "-af aresample -c:a pcm_s16le -t 0.05 -metadata composer=Bach" \
     "-af aresample -c:a pcm_s16le" "-show_entries format_tags"
 
-# 3GPP loci location: ties rounded to even, the altitude clipped to its
-# 16.16 range, and a missing altitude written as zero.
+# 3GPP loci location: coordinate rounding, altitude clipping and UTF-8 truncation.
+tests/data/mov-loci-location.txt: TAG = GEN
+tests/data/mov-loci-location.txt: | tests/data
+	$(M){ printf 'location=+00.03125-000.15625+32767.999999/'; \
+	    i=0; while test $$i -lt 50; do printf '\303\251'; i=$$((i + 1)); done; } > $@
+
 FATE_MOV_FFMPEG_FFPROBE-$(call TRANSCODE, PCM_S16LE, MP4 MOV, WAV_DEMUXER ARESAMPLE_FILTER) \
                        += fate-mov-mp4-loci fate-mov-mp4-loci-no-altitude
 fate-mov-mp4-loci fate-mov-mp4-loci-no-altitude: tests/data/asynth-44100-2.wav
+fate-mov-mp4-loci: tests/data/mov-loci-location.txt
 fate-mov-mp4-loci: CMD = transcode wav ./tests/data/asynth-44100-2.wav mp4 \
-    "-af aresample -c:a pcm_s16le -t 0.05 -metadata location=+00.03125-000.15625+32767.999999/Place" \
-    "-af aresample -c:a pcm_s16le" "-show_entries format_tags=location"
+    "-af aresample -c:a pcm_s16le -t 0.05 -/metadata $(TARGET_PATH)/tests/data/mov-loci-location.txt -metadata:s:a language=scc" \
+    "-af aresample -c:a pcm_s16le" "-show_entries format_tags=location:stream_tags=language"
 fate-mov-mp4-loci-no-altitude: CMD = transcode wav ./tests/data/asynth-44100-2.wav mp4 \
     "-af aresample -c:a pcm_s16le -t 0.05 -metadata location=-33.8568+151.2153/" \
     "-af aresample -c:a pcm_s16le" "-show_entries format_tags=location"
 
+# A moov larger than the output buffer has to be written whole on nonseekable output.
+tests/data/mov-large-comment: | tests/data
+	$(M)awk 'BEGIN { printf "comment="; for (i = 0; i < 33000; i++) printf "x" }' > $@
+
+FATE_MOV_FFMPEG-$(call ALLYES, COLOR_FILTER WRAPPED_AVFRAME_DECODER MPEG4_ENCODER MOV_MUXER MD5_PROTOCOL FILE_PROTOCOL) += fate-mov-frag-large-comment
+fate-mov-frag-large-comment: tests/data/mov-large-comment
+fate-mov-frag-large-comment: CMD = md5pipe -filter_complex color=s=2x2:r=1 -frames:v 1 -c:v mpeg4 -threads:v 1 -bitexact \
+    -/metadata $(TARGET_PATH)/tests/data/mov-large-comment -movflags empty_moov+frag_keyframe -f mov
+
 # The 3GPP TS 26.244 user data boxes have to be read back with their languages.
 FATE_MOV_FFMPEG_FFPROBE-$(call TRANSCODE, MPEG4, TGP MOV, LAVFI_INDEV COLOR_FILTER WRAPPED_AVFRAME_DECODER) += fate-mov-3gp-udta-metadata
 fate-mov-3gp-udta-metadata: CMD = transcode lavfi "color=s=32x32:r=1:d=1" 3gp \
-    "-c:v mpeg4 -metadata title=Title -metadata artist=Artist -metadata author=Author \
+    "-c:v mpeg4 -metadata:s:v language=fil-PH -metadata:s:v title=Video -metadata:s:v title-fre=Video \
+     -metadata title=Title -metadata artist=Artist -metadata author=Author \
      -metadata genre=Genre -metadata comment=Comment -metadata album=Album -metadata track=7 \
      -metadata copyright=Copyright -metadata date=2024 \
      -metadata title-eng=Title -metadata artist-eng=Artist -metadata author-eng=Author \
-     -metadata genre-eng=Genre -metadata comment-eng=Comment -metadata album-eng=Album \
+     -metadata genre-fre=Genre -metadata comment-eng=Comment -metadata album-eng=Album \
      -metadata copyright-eng=Copyright" \
-    "-c copy" "-show_entries format_tags"
+    "-c copy" "-show_entries format_tags:stream_tags=language,title,title-fre"
 
 # yuv2 defaults to full range BT.601; a colr matrix or a decoder option still takes precedence.
 MOV_YUV2_FILTERS = COLOR FORMAT SCALE
@@ -980,6 +995,29 @@ FATE_MOV_FFMPEG_FFPROBE-$(call REMUX, MOV, WAV_DEMUXER PCM_S16LE_DECODER ADPCM_M
 fate-mov-adpcm-ms-remux-delay-moov: tests/data/mov-adpcm_ms.mov
 fate-mov-adpcm-ms-remux-delay-moov: CMD = transcode mov $(TARGET_PATH)/tests/data/mov-adpcm_ms.mov mov \
   "-c:a copy -movflags +delay_moov -frag_duration 25000" "-c:a copy" "-show_entries stream=duration_ts"
+
+# Title and language metadata written by the muxers.
+# Load the UTF-8 value from a file to avoid Wine command-line conversion.
+# Use a frame wide enough for MPEG-4 decoder scratch buffers on all targets.
+tests/data/mov-encoder.txt: TAG = GEN
+tests/data/mov-encoder.txt: | tests/data
+	$(M)printf 'encoder=%028d\303\251\303\251' 0 > $@
+fate-mov-metadata-lang-mov: tests/data/mov-encoder.txt $(APITESTSDIR)/api-movenc-test$(EXESUF)
+MOV_METADATA_LANG_OPTS = -frames:v 1 -c:v mpeg4 -threads 1 -movflags +faststart -metadata title=Title -metadata title-fra=Title -metadata:s:v title=Video -metadata:s:v title-zzz=Video -metadata:s:v title-fre=Video -/metadata:s:v $(TARGET_PATH)/tests/data/mov-encoder.txt -metadata:s:v language=ZH,eng
+FATE_MOV_FFMPEG_FFPROBE-$(call TRANSCODE, MPEG4, MOV, LAVFI_INDEV COLOR_FILTER WRAPPED_AVFRAME_DECODER) += fate-mov-metadata-lang-mov
+fate-mov-metadata-lang-mov: CMD = transcode lavfi color=c=black:s=32x32:r=1 mov "$(MOV_METADATA_LANG_OPTS)" "-c copy" "-show_entries format_tags=title,title-fre:stream_tags=language,encoder,title,title-fre" && run $(APITESTSDIR)/api-movenc-test$(EXESUF) -r $(TARGET_PATH)/tests/data/fate/mov-metadata-lang-mov.mov
+
+# At a 10 MHz movie timescale, a ten-minute chapter overflows the
+# sample duration limit unless the chapter track uses its own timescale.
+tests/data/mov-long-chapters.ffmeta: TAG = COPY
+tests/data/mov-long-chapters.ffmeta: $(SRC_PATH)/tests/mov-long-chapters.ffmeta | tests/data
+	$(M)cp $< $@
+FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call ALLYES, SINE_FILTER ARESAMPLE_FILTER AAC_ENCODER MJPEG_DECODER FFMETADATA_DEMUXER IPOD_MUXER MOV_DEMUXER FILE_PROTOCOL) += fate-mov-cover-long-chapters
+fate-mov-cover-long-chapters: tests/data/mov-long-chapters.ffmeta
+fate-mov-cover-long-chapters: CMD = run_with_temp "$(FFMPEG) -nostdin -v error -filter_complex sine=r=22050:d=0.1[a] \
+  -f ffmetadata -i $(TARGET_PATH)/tests/data/mov-long-chapters.ffmeta -i $(TARGET_SAMPLES)/cover_art/Owner-iTunes_9.0.3.15.m4a \
+  -map '[a]' -map 1:v:0 -map_chapters 0 -c:a aac -c:v copy -disposition:v attached_pic -movie_timescale 10000000 -movflags disable_chpl -f ipod -y" \
+  "ffprobe$(PROGSSUF)$(EXESUF) -v error -of compact=p=0 -show_entries stream_disposition=attached_pic:chapter=start_time,end_time:chapter_tags=title" m4b
 
 FATE_FFMPEG += $(FATE_MOV_FFMPEG-yes)
 FATE_FFMPEG_FFPROBE += $(FATE_MOV_FFMPEG_FFPROBE-yes)
