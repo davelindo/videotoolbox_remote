@@ -3461,13 +3461,17 @@ The packet carrying it and the ones that follow are dropped, and their writes
 still return success.
 New extradata on the first packet is ignored.
 
-Opus granules count the coded samples of the packets.
+Opus and Vorbis granules count the coded samples of the packets.
 A gap between the timestamps of two packets of a link is therefore closed.
 A packet timestamp within 1 ms of that count can be taken as rounding.
 Such a timestamp follows the count, which can absorb a small
 @option{-output_ts_offset}.
 Samples trimmed in the middle of a link cannot be signalled, they are played.
 The muxer warns about those that side data trims.
+A last packet whose duration is more than 1 ms shorter than its coded samples
+trims the end of the link.
+A smaller difference is taken as rounding: an exact end trim needs discard
+padding side data.
 
 @table @option
 @item -page_duration @var{duration}
@@ -3517,7 +3521,13 @@ They then play the samples their pre-skip cannot skip, never skipping
 samples after the start.
 Only Opus keeps a pre-roll of a set duration, of at most the 65535 samples its
 pre-skip can hold.
-Vorbis keeps all of it, which is played.
+Vorbis keeps the last packet before the start, on which its decoder primes,
+and trims the start in the granule of the first audio page.
+A link ending on that page, a primer and first packet too large for one page,
+or a flush before the first presented packet play the samples before the start
+instead, with a warning.
+The granule only trims samples before timestamp zero: a start skip reaching
+past it is played from there, with a warning.
 Other codecs drop it and play the part of the first packet before the start.
 
 @end table
