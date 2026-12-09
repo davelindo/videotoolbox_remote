@@ -108,6 +108,34 @@ typedef struct MOVStsc {
     int id;
 } MOVStsc;
 
+typedef enum MOVComponentType {
+    /* ISO/IEC 23001-17 Table 1 */
+    MOV_CMPD_TYPE_MONOCHROME = 0,
+} MOVComponentType;
+
+typedef struct MOVCmpd {
+    uint32_t component_count;
+    uint16_t *component_types;
+} MOVCmpd;
+
+typedef struct MOVUnccComponent {
+    uint16_t component_index;
+    uint16_t component_bit_depth;
+    uint8_t component_format;
+    uint8_t component_align_size;
+} MOVUnccComponent;
+
+typedef struct MOVUncc {
+    uint8_t version;
+    uint32_t profile;
+    uint32_t component_count;
+    MOVUnccComponent *components;
+    uint8_t sampling_type, interleave_type, block_size;
+    uint32_t pixel_size, row_align_size, tile_align_size;
+    uint32_t num_tile_cols_minus_one, num_tile_rows_minus_one;
+    uint8_t block_flags;
+} MOVUncc;
+
 typedef struct MOVElst {
     int64_t duration;
     int64_t time;
@@ -180,9 +208,8 @@ typedef struct MOVFragmentStreamInfo {
     int64_t first_tfra_pts;
     int64_t tfdt_dts;
     int64_t next_trun_dts;
-    // Index of the first sample/trun in the fragment.
+    // Index of the first sample in the fragment.
     int index_base;
-    int index_entry;
     MOVEncryptionIndex *encryption_index;
     int stsd_id; // current fragment stsd_id
 } MOVFragmentStreamInfo;
@@ -243,6 +270,8 @@ typedef struct MOVStreamContext {
     int stsc_sample;
     unsigned int stps_count;
     unsigned *stps_data;  ///< partial sync sample for mpeg-2 open gop
+    MOVCmpd *cmpd;
+    MOVUncc *uncc;
     MOVElst *elst_data;
     unsigned int elst_count;
     int tts_index;
@@ -257,6 +286,7 @@ typedef struct MOVStreamContext {
     int time_scale;
     int64_t time_offset;  ///< time offset of the edit list entries
     int64_t min_corrected_pts;  ///< minimum Composition time shown by the edits excluding empty edits.
+    int stbl_index_entries; ///< initial index entries, after applying edits
     int current_sample;
     int64_t current_index;
     MOVIndexRange* index_ranges;
@@ -328,6 +358,9 @@ typedef struct MOVStreamContext {
     struct {
         struct AVAESCTR* aes_ctr;
         struct AVAES *aes_ctx;
+        MOVFragmentStreamInfo **sample_frags; ///< fragment of each indexed sample
+        unsigned int sample_frags_allocated_size;
+        int default_is_protected;
         unsigned int per_sample_iv_size;  // Either 0, 8, or 16.
         AVEncryptionInfo *default_encrypted_sample;
         MOVEncryptionIndex *encryption_index;
