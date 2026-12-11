@@ -168,12 +168,14 @@ Raw frame planes.
   with a matching payload representation are forwarded across that boundary.
   FFmpeg clients omit cross-mode side data with older servers. Packet-to-packet
   transcode continues to use `side_data.v2`.
-  The frame allowlist forwards A53 captions, Stereo3D, display matrix, AFD,
-  mastering display metadata, content light level, ICC profile, S12M timecode,
-  HDR10+, unregistered SEI, Dolby Vision RPU/metadata, HDR Vivid, and ambient
-  viewing environment records. Unknown or intentionally unsupported frame side
-  data is dropped by the client with a debug-level reason instead of being
-  transformed implicitly.
+  The daemon translates A53 captions, Stereo3D, display matrix, AFD, mastering
+  display metadata, content light level, ICC profile, S12M timecode, HDR10+
+  and ambient viewing environment in both directions. FFmpeg can also upload
+  unregistered SEI, Dolby Vision RPU and metadata, and HDR Vivid on FRAME.
+  Those four records have no compatible packet mapping and are omitted from
+  encoded PACKET side data. Other unsupported frame types are dropped by the
+  client with a debug-level reason. A side-data record alone does not guarantee
+  that a muxer embeds its contents in a file.
 
 **PACKET (Type 6)**
 

@@ -355,12 +355,20 @@ if [[ "${VTREMOTE_OBS_RECORDINGS:-0}" == 1 ]]; then
   VTREMOTE_PORT=""
   VTREMOTE_TOKEN=""
   vtremote_start_server "$BUILD_DIR/recording.server.log"
+  recording_port="$VTREMOTE_PORT"
+  relay=()
+  if [[ -n "${VTREMOTE_OBS_DELAY_MS:-}" ]]; then
+    relay=("$PYTHON_BIN" tests/integration/media_relay.py --port "$VTREMOTE_PORT"
+           --delay-ms "$VTREMOTE_OBS_DELAY_MS" --)
+    recording_port='{port}'
+  fi
   for codec in h264 hevc; do
     echo "Recording through normal libobs start/stop: $codec"
-    run_with_timeout "$CLIENT_TIMEOUT_SECS" env "${HARNESS_ENV[@]}" "${HARNESS_PREFIX[@]}" \
+    run_with_timeout "$CLIENT_TIMEOUT_SECS" env "${HARNESS_ENV[@]}" "${relay[@]}" "${HARNESS_PREFIX[@]}" \
       "$BUILD_DIR/obs_recording" "$PLUGIN_BINARY" "$ROOT/obs-plugin/data" \
-      "$VTREMOTE_PORT" "$codec" "$BUILD_DIR/$codec.mkv" 60 \
+      "$recording_port" "$codec" "$BUILD_DIR/$codec.mkv" 60 \
       >"$BUILD_DIR/$codec.recording.log" 2>&1
+    grep 'PASS normal libobs recording' "$BUILD_DIR/$codec.recording.log"
     "$ROOT/ffmpeg/ffmpeg" -v error -xerror -err_detect explode -i "$BUILD_DIR/$codec.mkv" -f null -
     "$ROOT/ffmpeg/ffprobe" -v error -count_frames -select_streams v:0 \
       -show_entries stream=codec_name,pix_fmt,nb_read_frames,extradata_size \

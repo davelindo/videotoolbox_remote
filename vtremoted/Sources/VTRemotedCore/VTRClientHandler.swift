@@ -323,7 +323,10 @@ public final class VTRClientHandler: @unchecked Sendable {
         )
 
         let mode = config.mode
-        let session = sessionFactory { [weak self] type, bodyParts in
+        if mode == .encode {
+            stats.update { $0.nominalFPS = Double(config.frameRate.num) / Double(config.frameRate.den) }
+        }
+        let session = sessionFactory { [weak self] type, bodyParts, submission in
             guard let self else { return }
             if type == .error {
                 guard failure.record(VTRemotedError.protocolViolation("asynchronous codec failure")) else { return }
@@ -343,8 +346,9 @@ public final class VTRClientHandler: @unchecked Sendable {
             }
             stats.update {
                 $0.bytesOut += Int64(VTRProtocol.headerSize + totalCount)
-                if type == .packet { $0.packetsOut += 1; $0.recordOutput() }
-                if type == .frame { $0.framesOut += 1; $0.recordOutput() }
+                if type == .packet { $0.packetsOut += 1 }
+                if type == .frame { $0.framesOut += 1 }
+                if type == .packet || type == .frame { $0.recordOutput(submittedAt: submission?.started) }
             }
             stats.maybeReport(mode: mode, logger: logger, intervalSeconds: 0.25)
         }
@@ -401,7 +405,10 @@ public final class VTRClientHandler: @unchecked Sendable {
         func sendDoneAndLog() throws {
             try failure.check()
             try messageIO.send(type: .done, body: Data())
-            self.stats.update { $0.bytesOut += Int64(VTRProtocol.headerSize) }
+            self.stats.update {
+                $0.bytesOut += Int64(VTRProtocol.headerSize)
+                $0.recordDone()
+            }
             let stats = stats.snapshot()
             let msg = switch configuration.mode {
             case .encode:
@@ -432,22 +439,24 @@ public final class VTRClientHandler: @unchecked Sendable {
 
                 switch type {
                 case .frame:
-                    stats.update { $0.framesIn += 1; $0.recordSubmit() }
+                    let submission = MediaSubmission(stats, frame: true)
                     if let streamSession = codecSession as? StreamingCodecSession {
-                        try streamSession.handleFrameStream(streamIO: streamIO, length: messageLength)
+                        try streamSession.handleFrameStream(streamIO: streamIO, length: messageLength,
+                                                            submission: submission)
                     } else {
                         let payload = try streamIO.readBody(length: messageLength, pool: inputBufferPool)
                         defer { inputBufferPool.return(payload) }
-                        try codecSession.handleFrameMessage(payload)
+                        try codecSession.handleFrameMessage(payload, submission: submission)
                     }
                 case .packet:
-                    stats.update { $0.packetsIn += 1; $0.recordSubmit() }
+                    let submission = MediaSubmission(stats, frame: false)
                     let payload = try streamIO.readBody(length: messageLength, pool: inputBufferPool)
                     defer { inputBufferPool.return(payload) }
-                    try codecSession.handlePacketMessage(payload)
+                    try codecSession.handlePacketMessage(payload, submission: submission)
                     try sendTranscodePacketAckIfNeeded(for: configuration)
                 case .flush:
                     try streamIO.skip(length: messageLength)
+                    stats.update { $0.recordFlush() }
                     try codecSession.flush()
                     try sendDoneAndLog()
                     return
@@ -477,13 +486,12 @@ public final class VTRClientHandler: @unchecked Sendable {
 
             switch type {
             case .frame:
-                stats.update { $0.framesIn += 1; $0.recordSubmit() }
-                try codecSession.handleFrameMessage(payload)
+                try codecSession.handleFrameMessage(payload, submission: MediaSubmission(stats, frame: true))
             case .packet:
-                stats.update { $0.packetsIn += 1; $0.recordSubmit() }
-                try codecSession.handlePacketMessage(payload)
+                try codecSession.handlePacketMessage(payload, submission: MediaSubmission(stats, frame: false))
                 try sendTranscodePacketAckIfNeeded(for: configuration)
             case .flush:
+                stats.update { $0.recordFlush() }
                 try codecSession.flush()
                 try sendDoneAndLog()
                 return

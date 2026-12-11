@@ -4,7 +4,7 @@ permalink: /llms.txt
 ---
 # VideoToolbox Remote (`videotoolbox_remote`) Briefing
 
-**Version**: v0.10.36
+**Version**: v0.10.37
 **License**: LGPL v2.1+ by default; optional GPL components depend on FFmpeg configuration.
 **Goal**: Produce video on any PC and use a Mac's dedicated media hardware for encoding. Capture, applications, Plex and automation stay on the source machine while a macOS 13+ Mac supplies VideoToolbox over the network.
 
@@ -37,8 +37,8 @@ Raw NV12/P010 frame producers can hand encoding to the Mac without an intermedia
 
 ### 1. Build Server (macOS)
 ```bash
-cd vtremoted && swift build -c release
-# Binary: .build/release/vtremoted
+make build-vtremoted
+# Binary: vtremoted/.build/release/vtremoted
 ```
 
 ### 2. Build Client (Linux/Mac/Windows)

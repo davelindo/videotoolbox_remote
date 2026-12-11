@@ -18,12 +18,21 @@ extern "C" {
 
 static const obs_encoder_info *encoder_info;
 static std::atomic<int> submitted{0};
+static std::atomic<uint64_t> longest_callback_ns{0};
+static std::atomic<int> over_budget{0};
 
 static bool observe_encode(void *data, encoder_frame *frame, encoder_packet *packet,
                            bool *received) {
+  const auto start = os_gettime_ns();
   bool ok = encoder_info->encode(data, frame, packet, received);
-  if (frame && ok)
+  if (frame && ok) {
+    const auto elapsed = os_gettime_ns() - start;
+    auto previous = longest_callback_ns.load();
+    while (elapsed > previous && !longest_callback_ns.compare_exchange_weak(previous, elapsed)) {}
+    if (elapsed > 1000000000 / 30)
+      ++over_budget;
     ++submitted;
+  }
   return ok;
 }
 
@@ -212,7 +221,8 @@ int main(int argc, char **argv) {
       std::this_thread::sleep_for(std::chrono::milliseconds(34));
     }
     auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while ((submitted < frames || recording->packets < frames) && !recording->failed &&
+    // Stop after acceptance. Waiting for every output here would hide tail loss.
+    while (submitted < frames && !recording->failed &&
            std::chrono::steady_clock::now() < deadline)
       std::this_thread::sleep_for(std::chrono::milliseconds(2));
     obs_output_stop(output);
@@ -222,6 +232,8 @@ int main(int argc, char **argv) {
     require(!recording->failed && submitted == frames && recording->packets == frames,
             "normal recording path lost frames or packets");
     std::cout << "PASS normal libobs recording codec=" << recording->codec << " frames=" << frames
+              << " longest_callback_ms=" << longest_callback_ns.load() / 1e6
+              << " over_budget=" << over_budget.load()
               << " extradata=" << recording->extradata_size << '\n';
     result = 0;
   } catch (const std::exception &error) {

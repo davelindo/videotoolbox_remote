@@ -23,39 +23,83 @@
             return buffer
         }
 
-        func testLeadingDropsDiscardOnlyTheirSideDataAndContinueOutput() throws {
+        func testSideDataTranslationPreservesCompatiblePayloads() {
+            typealias Codec = VideoToolboxCodecSession
+            let frameTypes: [UInt32] = [1, 2, 6, 7, 11, 14, 15, 16, 17, 26, 20, 23, 24, 25]
+            let frames = frameTypes.map { Codec.WireSideData(type: $0, data: Data([UInt8($0)])) }
+            let packets = Codec.translateSideData(frames, using: Codec.frameToPacketSideData)
+            XCTAssertEqual(packets.map(\.type), [23, 6, 5, 26, 20, 22, 28, 30, 31, 35])
+            let restored = Codec.translateSideData(packets, using: Codec.packetToFrameSideData)
+            XCTAssertEqual(restored.map(\.type), Array(frameTypes.prefix(10)))
+            XCTAssertEqual(restored.map(\.data), frames.prefix(10).map(\.data))
+        }
+
+        private func configure(_ session: VideoToolboxCodecSession, mode: String) throws {
             // VPS/SPS/PPS from a synthetic 96x64 HEVC stream with open GOPs.
             let extra = try XCTUnwrap(Data(base64Encoded:
                 "AAAAAUABDAH//wFgAAADAJAAAAMAAAMAHpWUCQAAAAFCAQEBYAAAAwCQAAADAAADAB6gMIEFllZUpMLwFoCAAAADAIAAAAYEAAAAAUQBwHPBiQ=="))
+            let request = ConfigureRequest(width: 96, height: 64, pixelFormat: VTRPixelFormat.nv12,
+                timebase: Timebase(num: 1, den: 90000), frameRate: (num: 30, den: 1),
+                options: ["mode": mode, "out_codec": "h264", "allow_sw": "1",
+                          "decode_async": "0", "decode_reorder_depth": "0", "max_b_frames": "0"],
+                extradata: extra)
+            _ = try session.configure(SessionConfiguration(codec: .hevc, request: request))
+        }
+
+        func testTwelveInFlightMarkersFollowTheirOwnCallback() throws {
+            let buffer = try image()
+            for paired in [false, true] {
+                let stats = LockedClientStats()
+                var markers: [UInt8] = []
+                let session = VideoToolboxCodecSession { type, chunks, input in
+                    XCTAssertEqual(type, .frame)
+                    let marker = try XCTUnwrap(chunks.last?.last)
+                    XCTAssertEqual(input?.started, UInt64(marker))
+                    markers.append(marker)
+                }
+                defer { session.shutdown() }
+                try configure(session, mode: "decode")
+                var callbacks = (0..<12).map { index in
+                    session.decodeHandler(submission: MediaSubmission(stats, frame: false, at: UInt64(index)),
+                                          sideData: [.init(type: 23, data: Data([252, 128, UInt8(index)]))])
+                }
+                XCTAssertEqual(stats.snapshot().pending, 12)
+                for index in callbacks.indices {
+                    let pts = CMTime(value: Int64(paired ? index / 2 : index), timescale: 30)
+                    callbacks[index](noErr, [], buffer, pts, CMTime(value: 1, timescale: 30))
+                }
+                callbacks.removeAll()
+                try session.flush()
+                XCTAssertEqual(markers, Array(UInt8(0)..<12))
+                XCTAssertEqual(stats.snapshot().pending, 0)
+            }
+        }
+
+        func testLeadingDropsDiscardOnlyTheirSideDataAndContinueOutput() throws {
             for mode in ["decode", "transcode"] {
                 var sent: [(VTRMessageType, Data)] = []
-                let session = VideoToolboxCodecSession { type, chunks in
+                let stats = LockedClientStats()
+                let session = VideoToolboxCodecSession { type, chunks, input in
+                    XCTAssertEqual(input?.started, 42)
                     sent.append((type, chunks.reduce(into: Data()) { $0.append($1) }))
                 }
                 defer { session.shutdown() }
-                let request = ConfigureRequest(width: 96, height: 64, pixelFormat: VTRPixelFormat.nv12,
-                    timebase: Timebase(num: 1, den: 90000), frameRate: (num: 30, den: 1),
-                    options: ["mode": mode, "out_codec": "h264", "allow_sw": "1",
-                              "decode_async": "0", "decode_reorder_depth": "0", "max_b_frames": "0"],
-                    extradata: extra)
-                _ = try session.configure(SessionConfiguration(codec: .hevc, request: request))
+                try configure(session, mode: mode)
                 let omitted = Data(repeating: 0xD3, count: 32)
                 let retained = Data(repeating: 0x7B, count: 32)
-                for pts in [Int64(3000), 4500] {
-                    session.storePendingDecodeSideData(ptsTicks: pts,
-                        sideData: [.init(type: 28, data: omitted)]) // AV_PKT_DATA_ICC_PROFILE
-                }
-                session.storePendingDecodeSideData(ptsTicks: 6000,
-                    sideData: [.init(type: 28, data: retained)])
-                session.handleDecoderOutput(status: kVTVideoDecoderReferenceMissingErr, flags: leadingDrop,
-                    imageBuffer: nil, pts: CMTime(value: 1, timescale: 30), duration: .invalid)
-                session.handleDecoderOutput(status: noErr, flags: leadingDrop.union(.asynchronous),
-                    imageBuffer: nil, pts: CMTime(value: 3, timescale: 60), duration: .invalid)
-                XCTAssertTrue(session.takePendingDecodeSideData(ptsTicks: 3000).isEmpty, mode)
-                XCTAssertTrue(session.takePendingDecodeSideData(ptsTicks: 4500).isEmpty, mode)
+                // Submit the retained picture first. Both leading callbacks arrive
+                // before it, with exactly the same presentation timestamp.
+                let picture = session.decodeHandler(submission: MediaSubmission(stats, frame: false, at: 42),
+                                                    sideData: [.init(type: 28, data: retained)])
+                let first = session.decodeHandler(submission: MediaSubmission(stats, frame: false),
+                                                  sideData: [.init(type: 28, data: omitted)])
+                let second = session.decodeHandler(submission: MediaSubmission(stats, frame: false),
+                                                   sideData: [.init(type: 28, data: omitted)])
+                let pts = CMTime(value: 2, timescale: 30)
+                second(kVTVideoDecoderReferenceMissingErr, leadingDrop, nil, pts, .invalid)
+                first(noErr, leadingDrop.union(.asynchronous), nil, pts, .invalid)
                 XCTAssertTrue(sent.isEmpty, mode)
-                session.handleDecoderOutput(status: noErr, flags: [], imageBuffer: try image(),
-                    pts: CMTime(value: 2, timescale: 30), duration: CMTime(value: 1, timescale: 30))
+                picture(noErr, [], try image(), pts, CMTime(value: 1, timescale: 30))
                 try session.flush()
                 XCTAssertEqual(sent.count, 1, mode)
                 XCTAssertEqual(sent.first?.0, mode == "decode" ? .frame : .packet, mode)
@@ -85,13 +129,13 @@
             ]
             for (status, flags, image) in cases {
                 var sent: [VTRMessageType] = []
-                let session = VideoToolboxCodecSession { type, _ in sent.append(type) }
-                session.handleDecoderOutput(status: status, flags: flags, imageBuffer: image,
-                    pts: .zero, duration: .invalid)
+                let session = VideoToolboxCodecSession { type, _, _ in sent.append(type) }
+                let input = MediaSubmission(LockedClientStats(), frame: false)
+                let callback = session.decodeHandler(submission: input, sideData: [])
+                callback(status, flags, image, .zero, .invalid)
                 XCTAssertEqual(sent, [.error], "status=\(status) flags=\(flags.rawValue)")
                 XCTAssertThrowsError(try session.flush())
-                session.handleDecoderOutput(status: kVTVideoDecoderReferenceMissingErr, flags: leadingDrop,
-                    imageBuffer: nil, pts: .zero, duration: .invalid)
+                callback(kVTVideoDecoderReferenceMissingErr, leadingDrop, nil, .zero, .invalid)
                 XCTAssertThrowsError(try session.flush(), "a drop must not clear an earlier failure")
             }
         }

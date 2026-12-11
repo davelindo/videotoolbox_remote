@@ -11,8 +11,8 @@ driver_dir=$1
 render_node=$2
 endpoint=$3
 codec=${4:-h264}
-output=${TMPDIR:-/tmp}/vtremote-vaapi-smoke-$$.mkv
-trap 'rm -f "$output"' EXIT INT TERM
+work=$(mktemp -d "${TMPDIR:-/tmp}/vtremote-vaapi-smoke.XXXXXX")
+trap 'rm -rf -- "$work"' EXIT INT TERM
 
 case "$codec" in
     h264) encoder=h264_vaapi; pixel=nv12; profile_args= ;;
@@ -32,6 +32,16 @@ ffmpeg -hide_banner -loglevel verbose \
     -f lavfi -i 'testsrc2=size=640x360:rate=30:duration=1' \
     -vf "format=${pixel},hwupload" \
     -c:v "$encoder" $profile_args -bf 0 -b:v 3M \
-    -an -y "$output"
+    -an "$work/video.ts"
 
-echo "smoke encode succeeded: $codec via $endpoint"
+# The driver returns in-band parameter sets. A second demux reads them
+# before Matroska needs its global header.
+ffmpeg -v error -xerror -i "$work/video.ts" -map 0:v:0 -c copy "$work/video.mkv"
+ffmpeg -v error -xerror -err_detect explode -i "$work/video.mkv" -f null -
+frames=$(ffprobe -v error -select_streams v:0 -count_frames \
+    -show_entries stream=nb_read_frames -of csv=p=0 "$work/video.mkv")
+if [ "$frames" != 30 ]; then
+    echo "expected 30 decoded frames, got $frames" >&2
+    exit 1
+fi
+echo "smoke encode succeeded: $codec, $frames frames decoded"

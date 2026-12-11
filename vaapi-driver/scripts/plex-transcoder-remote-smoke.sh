@@ -31,10 +31,7 @@ docker exec "$container" test -r \
   "${VTREMOTE_PLEX_BSF_LIBRARY:-/opt/vtremote-vaapi/lib/vtremote-plex-bsf.so}"
 
 audit_count() {
-  docker exec "$container" sh -c \
-    'audit=${VTREMOTE_PLEX_AUDIT_FILE:-/dev/shm/plex/vtremote-plex-wrapper.log};
-     if [ -f "$audit" ]; then wc -l < "$audit"; else printf "0\n"; fi' |
-    tr -d ' '
+  docker exec "$container" sh -c 'grep -cx remote-decode-scale-encode "$1" || test "$?" = 1' sh "$audit"
 }
 
 cleanup() {
@@ -119,6 +116,21 @@ run_case() {
   container_artifacts+=("$container_input")
   before=$(audit_count)
 
+  if [[ "$name" == h264-to-h264 ]]; then
+    # Stream copy has no remote encoder. Check that the actual native binary
+    # processes it and the wrapper records why no offload occurred.
+    docker exec "${remote_environment[@]}" "$container" "$transcoder" \
+      -hide_banner -loglevel error -i "$container_input" -map 0:v:0 -c:v copy -an -f null -
+    local decision
+    decision=$(docker exec "$container" tail -1 "$audit.decision")
+    if [[ "$decision" != *"runtime_supported=1 encoder_index=-1 "* ||
+          "$decision" != *"transformed=0"* || $(audit_count) != "$before" ]]; then
+      echo "Unexpected Plex stream-copy decision: $decision" >&2
+      return 1
+    fi
+    echo "OK: native stream copy, no VA-API encoder requested"
+  fi
+
   docker exec "${remote_environment[@]}" "$container" "$transcoder" \
     -hide_banner -loglevel warning \
     -codec:0 "$input_codec" \
@@ -191,6 +203,10 @@ run_case() {
 }
 
 host_work_dir=$(mktemp -d "${TMPDIR:-/tmp}/vtremote-plex-smoke.XXXXXX")
+# A private marker prevents unrelated Plex activity from satisfying this check.
+audit=$(docker exec "$container" mktemp /transcode/vtremote-audit.XXXXXX)
+container_artifacts+=("$audit" "$audit.decision")
+remote_environment+=(-e "VTREMOTE_PLEX_AUDIT_FILE=$audit")
 run_case h264-to-h264 h264 h264 h264_vaapi h264 High
 run_case hevc-main10-to-h264 hevc10 hevc h264_vaapi h264 High
 run_case h264-to-hevc h264 h264 hevc_vaapi hevc Main

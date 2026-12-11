@@ -66,6 +66,10 @@ PLEX_CONTAINER=plex \
   ./vaapi-driver/scripts/plex-transcoder-remote-smoke.sh
 ```
 
+The smoke test uses its own temporary audit file. A stream-copy control must
+stay native and log a missing VA-API encoder. Each remote conversion must add
+a fresh handshake marker. The test removes its audit and decision files on exit.
+
 This validates the actual Plex binary, injected filter, network protocol, Mac
 decoder/scaler/encoder, and returned bitstream. It requires host `ffmpeg` and
 `ffprobe`, but no Plex token, library, or Plex Pass entitlement.

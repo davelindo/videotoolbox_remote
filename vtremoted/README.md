@@ -4,8 +4,14 @@
 
 ## Build
 
+From the repository root, use the release target. It passes the active SDK
+version and deployment target separately to the linker. Plain SwiftPM builds
+can record the deployment target as the SDK version, changing Core Image's
+HLG highlight handling on newer systems.
+
 ```bash
-swift build -c release
+make build-vtremoted
+cd vtremoted
 ```
 
 The Swift package supports macOS 13 and newer. Building on macOS 27 or with a newer SDK keeps the binary's minimum OS at macOS 13 unless `MACOSX_DEPLOYMENT_TARGET` is explicitly overridden.

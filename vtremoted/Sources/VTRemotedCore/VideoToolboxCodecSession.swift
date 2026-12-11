@@ -17,7 +17,7 @@
             guard failure.record(error) else { return }
             logger.error("fatal codec error: \(error)")
             let body = ErrorResponse(code: 5, message: "codec failed: \(error)").encode()
-            do { try send(.error, [body]) }
+            do { try send(.error, [body], nil) }
             catch { logger.error("terminal error send failed: \(error)") }
         }
 
@@ -66,10 +66,8 @@
 
         private var decodeAsyncEnabled = false
         private var decodeReorderDepth = 0
-        private var decodeReorderBuffer: DecodeReorderBuffer<[Data]>?
+        private var decodeReorderBuffer: DecodeReorderBuffer<DecodedPayload>?
         private var transcodeReorderBuffer: DecodeReorderBuffer<TranscodeFramePayload>?
-        private var pendingDecodeSideDataByPts: [Int64: [WireSideData]] = [:]
-        private var pendingDecodeSideDataOrder: [Int64] = []
         private var transcodeOutputPool: CVPixelBufferPool?
         private var transcodeTransferSession: VTPixelTransferSession?
         private let transcodePixelTransfer = TranscodePixelTransfer()
@@ -94,7 +92,7 @@
 
         // FFmpeg's AVFrameSideDataType and AVPacketSideDataType use distinct IDs.
         // Map only types with the same payload representation in both enums.
-        private static let frameToPacketSideData: [UInt32: UInt32] = [
+        static let frameToPacketSideData: [UInt32: UInt32] = [
             1: 23, // A53 CC
             2: 6,  // Stereo3D
             6: 5,  // Display matrix
@@ -106,11 +104,11 @@
             17: 31, // HDR10+
             26: 35  // Ambient viewing environment
         ]
-        private static let packetToFrameSideData = Dictionary(
+        static let packetToFrameSideData = Dictionary(
             uniqueKeysWithValues: frameToPacketSideData.map { ($0.value, $0.key) }
         )
 
-        private static func translateSideData(_ records: [WireSideData], using types: [UInt32: UInt32])
+        static func translateSideData(_ records: [WireSideData], using types: [UInt32: UInt32])
             -> [WireSideData] {
             records.compactMap { record in
                 types[record.type].map { WireSideData(type: $0, data: record.data) }
@@ -119,64 +117,27 @@
 
         private class FrameContext {
             let seq: UInt64
+            let submission: MediaSubmission?
             let pixelBuffer: CVPixelBuffer?
             let sideData: [WireSideData]
             let isWarmup: Bool
             init(
                 seq: UInt64,
+                submission: MediaSubmission? = nil,
                 pixelBuffer: CVPixelBuffer? = nil,
                 sideData: [WireSideData] = [],
                 isWarmup: Bool = false
             ) {
                 self.seq = seq
+                self.submission = submission
                 self.pixelBuffer = pixelBuffer
                 self.sideData = sideData
                 self.isWarmup = isWarmup
             }
         }
 
-        private func clearPendingDecodeSideData() {
-            callbackLock.lock()
-            pendingDecodeSideDataByPts.removeAll(keepingCapacity: true)
-            pendingDecodeSideDataOrder.removeAll(keepingCapacity: true)
-            callbackLock.unlock()
-        }
-
-        func storePendingDecodeSideData(ptsTicks: Int64, sideData: [WireSideData]) {
-            guard !sideData.isEmpty else { return }
-            guard ptsTicks != Self.noPtsTicks else {
-                logger.debug("dropping decode side data without PTS")
-                return
-            }
-
-            callbackLock.lock()
-            if pendingDecodeSideDataByPts[ptsTicks] != nil {
-                pendingDecodeSideDataOrder.removeAll { $0 == ptsTicks }
-            }
-            pendingDecodeSideDataByPts[ptsTicks] = sideData
-            pendingDecodeSideDataOrder.append(ptsTicks)
-
-            let limit = max(16, decodeReorderDepth + 8)
-            while pendingDecodeSideDataOrder.count > limit {
-                let evictedPts = pendingDecodeSideDataOrder.removeFirst()
-                pendingDecodeSideDataByPts.removeValue(forKey: evictedPts)
-            }
-            callbackLock.unlock()
-        }
-
-        func takePendingDecodeSideData(ptsTicks: Int64) -> [WireSideData] {
-            guard ptsTicks != Self.noPtsTicks else { return [] }
-
-            callbackLock.lock()
-            let sideData = pendingDecodeSideDataByPts.removeValue(forKey: ptsTicks) ?? []
-            if !sideData.isEmpty {
-                pendingDecodeSideDataOrder.removeAll { $0 == ptsTicks }
-            }
-            callbackLock.unlock()
-            return sideData
-        }
-
         private struct PendingEncodedPacket {
+            let submission: MediaSubmission?
             let ptsTicks: Int64
             let dtsTicks: Int64
             let durTicks: Int64
@@ -185,7 +146,13 @@
             let sideData: [WireSideData]
         }
 
+        private struct DecodedPayload {
+            let submission: MediaSubmission
+            let chunks: [Data]
+        }
+
         private struct TranscodeFramePayload {
+            let submission: MediaSubmission
             let pixelBuffer: CVPixelBuffer
             let durTicks: Int64
             let sideData: [WireSideData]
@@ -285,14 +252,15 @@
         // `flags` mirrors the FRAME wire keyframe request passed to VideoToolbox.
         private func encodePreparedFrame(
             session: VTCompressionSession,
+            submission: MediaSubmission,
             pixelBuffer: CVPixelBuffer,
-            ptsTicks: Int64,
-            durTicks: Int64,
+            timing: (pts: Int64, duration: Int64),
             flags: UInt32,
             sideData: [WireSideData] = []
         ) throws {
             guard let config else { throw VTRemotedError.protocolViolation("FRAME before CONFIGURE") }
 
+            let (ptsTicks, durTicks) = timing
             let pts = cmTimeOrInvalid(fromTicks: ptsTicks, timebase: config.timebase)
             let duration = durTicks > 0 ? cmTime(fromTicks: durTicks, timebase: config.timebase) : .invalid
             let forceKey = (flags & 1) != 0 || takeForceKeyframeNext()
@@ -301,7 +269,8 @@
             let seq = nextEncodeSeq()
             // Retain the pixel buffer until the encoder callback fires. VideoToolbox may consume frames
             // asynchronously, and the pool can otherwise recycle the buffer while it is still in use.
-            let frameContext = FrameContext(seq: seq, pixelBuffer: pixelBuffer, sideData: sideData)
+            let frameContext = FrameContext(seq: seq, submission: submission,
+                                            pixelBuffer: pixelBuffer, sideData: sideData)
             let ctxPtr = Unmanaged.passRetained(frameContext).toOpaque()
 
             var infoFlags = VTEncodeInfoFlags()
@@ -413,7 +382,6 @@
             decodeReorderDepth = 0
             decodeReorderBuffer = nil
             transcodeReorderBuffer = nil
-            clearPendingDecodeSideData()
             transcodeOutputPool = nil
             transcodeTransferSession = nil
             transcodePixelTransfer.reset()
@@ -464,7 +432,7 @@
             }
         }
 
-        func handleFrameMessage(_ payload: Data) throws {
+        func handleFrameMessage(_ payload: Data, submission: MediaSubmission) throws {
             try failure.check()
             guard let config else { throw VTRemotedError.protocolViolation("FRAME before CONFIGURE") }
             guard config.mode == .encode else { return }
@@ -657,15 +625,15 @@
             inputLocked = false
             try encodePreparedFrame(
                 session: session,
+                submission: submission,
                 pixelBuffer: pBuffer,
-                ptsTicks: ptsTicks,
-                durTicks: durTicks,
+                timing: (ptsTicks, durTicks),
                 flags: flags,
                 sideData: sideData
             )
         }
 
-        func handleFrameStream(streamIO: VTRStreamIO, length: Int) throws {
+        func handleFrameStream(streamIO: VTRStreamIO, length: Int, submission: MediaSubmission) throws {
             try failure.check()
             guard let config else { throw VTRemotedError.protocolViolation("FRAME before CONFIGURE") }
             guard config.mode == .encode else {
@@ -901,9 +869,9 @@
             inputLocked = false
             try encodePreparedFrame(
                 session: session,
+                submission: submission,
                 pixelBuffer: pBuffer,
-                ptsTicks: ptsTicks,
-                durTicks: durTicks,
+                timing: (ptsTicks, durTicks),
                 flags: flags,
                 sideData: sideData
             )
@@ -911,6 +879,7 @@
 
         private func encodePixelBuffer(
             _ pixelBuffer: CVPixelBuffer,
+            submission: MediaSubmission,
             pts: CMTime,
             duration: CMTime,
             sideData: [WireSideData] = []
@@ -920,7 +889,8 @@
             let props: CFDictionary? = forceKey ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
 
             let seq = nextEncodeSeq()
-            let frameContext = FrameContext(seq: seq, pixelBuffer: pixelBuffer, sideData: sideData)
+            let frameContext = FrameContext(seq: seq, submission: submission,
+                                            pixelBuffer: pixelBuffer, sideData: sideData)
             let ctxPtr = Unmanaged.passRetained(frameContext).toOpaque()
 
             let status = VTCompressionSessionEncodeFrame(
@@ -938,13 +908,13 @@
             }
         }
 
-        func handlePacketMessage(_ payload: Data) throws {
+        func handlePacketMessage(_ payload: Data, submission: MediaSubmission) throws {
             // Drain temporary Objective-C ownership per packet. VideoToolbox
             // retains the block buffer itself until asynchronous decode ends.
-            try autoreleasepool { try submitPacket(payload) }
+            try autoreleasepool { try submitPacket(payload, submission: submission) }
         }
 
-        private func submitPacket(_ payload: Data) throws {
+        private func submitPacket(_ payload: Data, submission: MediaSubmission) throws {
             try failure.check()
             guard let config else { throw VTRemotedError.protocolViolation("PACKET before CONFIGURE") }
             guard config.mode == .decode || config.mode == .transcode else { return }
@@ -970,7 +940,6 @@
             guard let session = decompressionSession, let fmt = formatDescription else {
                 throw VTRemotedError.videoToolboxUnavailable
             }
-            storePendingDecodeSideData(ptsTicks: ptsTicks, sideData: sideData)
 
             let dataCount = lengthPrefixed.count
             let bufferBlock = try PacketBlockBuffer.make(lengthPrefixed)
@@ -1001,11 +970,11 @@
                 // kVTDecodeFrame_EnableAsynchronousDecompression (1<<0)
                 decodeFlags = VTDecodeFrameFlags(rawValue: 1 << 0)
             }
-            status = VTDecompressionSessionDecodeFrame(session,
-                                                       sampleBuffer: sampleBuffer,
-                                                       flags: decodeFlags,
-                                                       frameRefcon: nil,
-                                                       infoFlagsOut: nil)
+            // Bind metadata to this sample. PTS can be repeated, absent or reordered.
+            status = VTDecompressionSessionDecodeFrame(
+                session, sampleBuffer: sampleBuffer, flags: decodeFlags, infoFlagsOut: nil,
+                outputHandler: decodeHandler(submission: submission, sideData: sideData)
+            )
             guard status == noErr else {
                 throw VTRemotedError.ioError(code: Int32(status), message: "VTDecompressionSessionDecodeFrame failed")
             }
@@ -1201,6 +1170,9 @@
 
             let realSession = try makeSession()
             compressionSession = realSession
+            let hardware = hardwareStatus(realSession,
+                key: kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder)
+            logger.info("ENCODE codec=\(codec) hardware=\(hardware)")
 
             // Ensure the first real frame is a clean keyframe.
             callbackLock.lock()
@@ -1745,9 +1717,9 @@
                     : pkt.sideData
                 let sideDataBlob = Self.writeWireSideData(sideData)
                 if sideDataBlob.isEmpty {
-                    try send(.packet, [meta.data, pkt.annex])
+                    try send(.packet, [meta.data, pkt.annex], pkt.submission)
                 } else {
-                    try send(.packet, [meta.data, pkt.annex, sideDataBlob])
+                    try send(.packet, [meta.data, pkt.annex, sideDataBlob], pkt.submission)
                 }
             } catch {
                 fail(error)
@@ -1870,6 +1842,7 @@
             let isKey = notSync != true
 
             let pkt = PendingEncodedPacket(
+                submission: context?.submission,
                 ptsTicks: ptsTicks,
                 dtsTicks: rawDtsTicks,
                 durTicks: durTicks,
@@ -2167,9 +2140,9 @@
             return meta.data
         }
 
-        private func sendDecodedFrames(_ frames: [ReorderedDecodedFrame<[Data]>]) {
+        private func sendDecodedFrames(_ frames: [ReorderedDecodedFrame<DecodedPayload>]) {
             for frame in frames {
-                var chunks = frame.payload
+                var chunks = frame.payload.chunks
                 if frame.clamped {
                     logger.info(
                         "WARN decode async late frame pts=\(frame.originalPtsTicks) " +
@@ -2180,30 +2153,30 @@
                     }
                 }
                 do {
-                    try send(.frame, chunks)
+                    try send(.frame, chunks, frame.payload.submission)
                 } catch {
                     fail(error)
                 }
             }
         }
 
-        private func enqueueDecodedFrame(ptsTicks: Int64, durTicks: Int64, chunks: [Data]) {
+        private func enqueueDecodedFrame(ptsTicks: Int64, durTicks: Int64, payload: DecodedPayload) {
             decodeOutputLock.lock()
             defer { decodeOutputLock.unlock() }
             callbackLock.lock()
-            let frames: [ReorderedDecodedFrame<[Data]>]
+            let frames: [ReorderedDecodedFrame<DecodedPayload>]
             if !decodeAsyncEnabled {
                 let frame = ReorderedDecodedFrame(originalPtsTicks: ptsTicks,
                                                   ptsTicks: ptsTicks,
                                                   durTicks: durTicks,
-                                                  payload: chunks,
+                                                  payload: payload,
                                                   clamped: false)
                 frames = [frame]
             } else {
                 if decodeReorderBuffer == nil {
                     decodeReorderBuffer = DecodeReorderBuffer(depth: decodeReorderDepth)
                 }
-                frames = decodeReorderBuffer?.enqueue(ptsTicks: ptsTicks, durTicks: durTicks, payload: chunks) ?? []
+                frames = decodeReorderBuffer?.enqueue(ptsTicks: ptsTicks, durTicks: durTicks, payload: payload) ?? []
             }
             callbackLock.unlock()
             sendDecodedFrames(frames)
@@ -2234,6 +2207,7 @@
                 }
                 encodePixelBuffer(
                     outputBuffer,
+                    submission: frame.payload.submission,
                     pts: pts,
                     duration: duration,
                     sideData: config.hdrToSDR == nil ? frame.payload.sideData :
@@ -2242,7 +2216,8 @@
             }
         }
 
-        private func enqueueTranscodeFrame(pixelBuffer: CVPixelBuffer, pts: CMTime, duration: CMTime) {
+        private func enqueueTranscodeFrame(pixelBuffer: CVPixelBuffer, pts: CMTime, duration: CMTime,
+                                           submission: MediaSubmission, sideData: [WireSideData]) {
             decodeOutputLock.lock()
             defer { decodeOutputLock.unlock() }
             guard let config else { return }
@@ -2252,8 +2227,8 @@
             } else {
                 0
             }
-            let sideData = takePendingDecodeSideData(ptsTicks: ptsTicks)
-            let payload = TranscodeFramePayload(pixelBuffer: pixelBuffer, durTicks: durTicks, sideData: sideData)
+            let payload = TranscodeFramePayload(submission: submission, pixelBuffer: pixelBuffer,
+                                                durTicks: durTicks, sideData: sideData)
 
             callbackLock.lock()
             // Synchronous callbacks can still arrive in decode order for B-frames.
@@ -2522,17 +2497,16 @@
             logger.info("DECODE reconfigured H.264 parameter sets")
         }
 
-        private func createDecoder(_ config: SessionConfiguration, format fmt: CMFormatDescription) throws {
-            var callback = VTDecompressionOutputCallbackRecord(
-                decompressionOutputCallback: { refCon, _, status, flags, imageBuffer, pts, duration in
-                    let unmanaged = Unmanaged<VideoToolboxCodecSession>.fromOpaque(refCon!)
-                    let session = unmanaged.takeUnretainedValue()
-                    session.handleDecoderOutput(status: status, flags: flags, imageBuffer: imageBuffer,
-                                                pts: pts, duration: duration)
-                },
-                decompressionOutputRefCon: UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
-            )
+        private func hardwareStatus(_ session: VTSession, key: CFString) -> String {
+            var result: CFTypeRef?
+            let status = withUnsafeMutablePointer(to: &result) { pointer in
+                VTSessionCopyProperty(session, key: key, allocator: kCFAllocatorDefault,
+                                      valueOut: UnsafeMutableRawPointer(pointer))
+            }
+            return status == noErr ? String(describing: result) : "unknown(status=\(status))"
+        }
 
+        private func createDecoder(_ config: SessionConfiguration, format fmt: CMFormatDescription) throws {
             let attrs: [CFString: Any] = [
                 kCVPixelBufferPixelFormatTypeKey: config.hdrToSDR == nil ? cvPixelFormat :
                     kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
@@ -2544,25 +2518,16 @@
                 formatDescription: fmt,
                 decoderSpecification: nil,
                 imageBufferAttributes: attrs as CFDictionary,
-                outputCallback: &callback,
+                outputCallback: nil,
                 decompressionSessionOut: &decompressionSessionPtr
             )
             guard status == noErr, let session = decompressionSessionPtr else {
                 throw VTRemotedError.ioError(code: Int32(status), message: "VTDecompressionSessionCreate failed")
             }
 
-            var usingHardware: CFTypeRef?
-            let hardwareStatus = withUnsafeMutablePointer(to: &usingHardware) { pointer in
-                VTSessionCopyProperty(
-                    session,
-                    key: kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
-                    allocator: kCFAllocatorDefault,
-                    valueOut: UnsafeMutableRawPointer(pointer)
-                )
-            }
-            let hardwareDescription = hardwareStatus == noErr ?
-                String(describing: usingHardware) : "unknown(status=\(hardwareStatus))"
-            logger.info("DECODE codec=\(config.codec) hardware=\(hardwareDescription) async=\(decodeAsyncEnabled)")
+            let hardware = hardwareStatus(session,
+                key: kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder)
+            logger.info("DECODE codec=\(config.codec) hardware=\(hardware) async=\(decodeAsyncEnabled)")
             
             // Apply RealTime property
             let isRealtime: CFBoolean
@@ -2576,8 +2541,17 @@
             decompressionSession = session
         }
 
-        func handleDecoderOutput(status: OSStatus, flags: VTDecodeInfoFlags, imageBuffer: CVImageBuffer?,
-                                 pts: CMTime, duration: CMTime) {
+        func decodeHandler(submission: MediaSubmission, sideData: [WireSideData]) -> VTDecompressionOutputHandler {
+            { [weak self] status, flags, imageBuffer, pts, duration in
+                guard let self, let image = decoderImage(status: status, flags: flags, imageBuffer: imageBuffer,
+                                                         pts: pts, duration: duration) else { return }
+                handleDecodedFrame(pixelBuffer: image, pts: pts, duration: duration,
+                                   submission: submission, sideData: sideData)
+            }
+        }
+
+        private func decoderImage(status: OSStatus, flags: VTDecodeInfoFlags, imageBuffer: CVImageBuffer?,
+                                  pts: CMTime, duration: CMTime) -> CVPixelBuffer? {
             let leadingDrop: VTDecodeInfoFlags = [.frameDropped, .skippedLeadingFrameDropped]
             // A seek to a sync picture can omit leading pictures with unavailable
             // references. Only this documented omission is nonfatal; an image or
@@ -2585,28 +2559,27 @@
             if imageBuffer == nil,
                status == noErr || status == kVTVideoDecoderReferenceMissingErr,
                flags == leadingDrop || flags == leadingDrop.union(.asynchronous) {
-                if let config {
-                    let ptsTicks = ticksOrNoPts(from: pts, timebase: config.timebase)
-                    _ = takePendingDecodeSideData(ptsTicks: ptsTicks)
-                }
-                logger.debug("DECODE skipped leading frame status=\(status) flags=\(flags.rawValue) pts=\(pts.value)/\(pts.timescale)")
-                return
+                logger.debug("DECODE skipped leading frame status=\(status) flags=\(flags.rawValue) " +
+                             "pts=\(pts.value)/\(pts.timescale)")
+                return nil
             }
             guard status == noErr, !flags.contains(.skippedLeadingFrameDropped), let img = imageBuffer else {
                 let detail = "decoder callback produced no frame " +
                     "(flags=\(flags.rawValue) image=\(imageBuffer != nil) " +
                     "pts=\(pts.value)/\(pts.timescale) duration=\(duration.value)/\(duration.timescale))"
                 fail(VTRemotedError.ioError(code: Int32(status), message: detail))
-                return
+                return nil
             }
-            handleDecodedFrame(pixelBuffer: img, pts: pts, duration: duration)
+            return img
         }
 
-        private func handleDecodedFrame(pixelBuffer: CVPixelBuffer, pts: CMTime, duration: CMTime) {
+        private func handleDecodedFrame(pixelBuffer: CVPixelBuffer, pts: CMTime, duration: CMTime,
+                                        submission: MediaSubmission, sideData: [WireSideData]) {
             guard !failure.hasFailed else { return }
             guard let config else { return }
             if config.mode == .transcode {
-                enqueueTranscodeFrame(pixelBuffer: pixelBuffer, pts: pts, duration: duration)
+                enqueueTranscodeFrame(pixelBuffer: pixelBuffer, pts: pts, duration: duration,
+                                      submission: submission, sideData: sideData)
                 return
             }
 
@@ -2628,8 +2601,6 @@
             } else {
                 0
             }
-            let sideData = takePendingDecodeSideData(ptsTicks: ptsTicks)
-
             var chunks: [Data] = []
             chunks.reserveCapacity(sideData.isEmpty ? 5 : 6)
             chunks.append(makeDecodedFrameMeta(ptsTicks: ptsTicks, durTicks: durTicks))
@@ -2735,7 +2706,8 @@
                 chunks.append(sideDataBlob)
             }
 
-            enqueueDecodedFrame(ptsTicks: ptsTicks, durTicks: durTicks, chunks: chunks)
+            enqueueDecodedFrame(ptsTicks: ptsTicks, durTicks: durTicks,
+                                payload: DecodedPayload(submission: submission, chunks: chunks))
         }
 
         // MARK: - Helpers

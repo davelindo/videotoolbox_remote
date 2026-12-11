@@ -51,18 +51,6 @@ tar -xzf ffmpeg-linux-x86_64.tar.gz -C ffmpeg-client
 
 Unpack the corresponding archive on other client platforms. Use its `ffmpeg` binary for the following examples (`ffmpeg.exe` on Windows).
 
-## Your first remote encode
-
-```bash
-./ffmpeg-client/ffmpeg -i input.mkv \
-  -c:v h264_videotoolbox_remote \
-  -vt_remote_host 192.168.1.20:5555 \
-  -b:v 6M -g 240 -c:a copy -c:s copy \
-  output.mkv
-```
-
-FFmpeg decodes and filters locally, sends raw video frames to the Mac, then muxes the returned H.264 packets. Audio and subtitles are copied in this example. Select `hevc_videotoolbox_remote` for HEVC; use supported 10-bit formats and `-profile:v main10` for HEVC Main 10.
-
 ## Packet transcoding for batch jobs
 
 For H.264/HEVC input, keep decoded frames on the Mac and send compressed packets in both directions:
@@ -140,6 +128,20 @@ done
 ```
 
 Review bitrate, output format and visual quality on representative files before a whole-library conversion. A fast preset and higher concurrency can change throughput, quality and power; choose them from measurements on your own hardware.
+
+## Your first remote encode
+
+Use this path for local filtering or a live source. Set `MAC_HOST` to the Mac's address. FFmpeg sends raw video frames to the Mac and muxes the returned H.264 packets.
+
+```bash
+./ffmpeg-client/ffmpeg -i input.mkv \
+  -c:v h264_videotoolbox_remote \
+  -vt_remote_host "${MAC_HOST}:5555" \
+  -b:v 6M -g 240 -c:a copy -c:s copy \
+  output.mkv
+```
+
+For HEVC Main 10, use `hevc_videotoolbox_remote`, supported 10-bit input and `-profile:v main10`. [Measure the two transport directions](capture-and-encode.html#choose-wire-compression-for-the-link) before selecting compression for capture or a local filter.
 
 ## Share the endpoint securely
 

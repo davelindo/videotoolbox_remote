@@ -68,6 +68,20 @@ This runs:
 
 If `libobs` dev headers/libs are unavailable, the integration runner skips locally. CI installs `libobs` and runs both paths.
 
+On a hardware test Mac with libobs and the FFmpeg development libraries,
+exercise normal recording stop with delayed replies.
+
+```bash
+VTREMOTE_OBS_RECORDINGS=1 VTREMOTE_OBS_DELAY_MS=8 \
+  bash tests/integration/run_obs_plugin_integration.sh
+```
+
+The harness stops after the encoder accepts the last input, checks all 60
+packets and decodes the H.264 and HEVC recordings. The report includes the
+longest encode callback and the number exceeding one 30 fps frame period.
+This covers the local test output. A streaming service or an abrupt disconnect
+requires a separate test.
+
 ## CI
 
 GitHub Actions includes an `obs-plugin` Linux job that installs `libobs` and runs both the smoke and `libobs` integration tests whenever OBS plugin or related integration files change.

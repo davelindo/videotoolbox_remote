@@ -61,6 +61,27 @@ For performance tests and benchmarks, use the release daemon:
 export VTREMOTED="$PWD/vtremoted/.build/release/vtremoted"
 ```
 
+## Qualify a release pair
+
+On a Mac with Python 3.11+, LZ4 and Zstd, unpack matching candidate
+archives outside Git. Use `make build-vtremoted` for a source candidate.
+Pass the actual executable paths. The fixture FFmpeg needs libx264 and
+libx265. Point `TMPDIR` outside Git and retain the report with the build.
+
+```bash
+python3 tests/integration/qualify_hardware.py \
+  --ffmpeg "$CLIENT/ffmpeg" --ffprobe "$CLIENT/ffprobe" \
+  --daemon "$SERVER/vtremoted" --fixture-ffmpeg ffmpeg
+```
+
+The report identifies binaries by version and SHA-256. It checks repeated
+timestamps, bounded seeks and audio sync, HEVC leading pictures, padded
+uploads, HDR preservation and tone mapping. Missing hardware evidence or
+incorrect retained-picture counts fail the run. HDR conversion is skipped
+on systems older than macOS 15. Keep the generated media and logs private.
+
+## Shared capacity
+
 For a sustained comparison on macOS, preserve the baseline binaries first, then run:
 
 ```bash
@@ -77,6 +98,27 @@ The command owns fresh loopback daemons. It repeats compressed input packets int
 `metadata.json`, `runs.jsonl`, and `summary.json` capture source/binary/fixture identity, settings, fps, CPU time, peak RSS, wire bytes, exact counts and independent decode validation of encoded output. Summary distributions include variation. Latencies run from server input submission through completed output send; logarithmic histogram counts merge across sessions and repeats for p50/p95/p99 (up to 4.5% bucket quantization above the one-microsecond floor). Old baseline binaries without histograms retain their per-session percentiles but have no merged percentile estimate. Summed process RSS peaks are an upper bound, not a simultaneous measurement. Raw-fps Jain fairness is meaningful for equal workloads; mixed modes have different costs.
 
 Warm-up throughput estimates each session's frame count for the requested minimum duration. Check `all_sustained`; increase `--frames` if any run is shorter. Correctness failures stop the run independently of speed. Raw decode timing runs validate counts; use the API/plane tests and a separate pixel comparison when changing decode memory paths. No hardware regression threshold is chosen before measuring variance. This runner currently measures loopback; the existing `bench_vtremote.sh` supports an explicitly designated remote server, without the new aggregate resource capture.
+
+For a mixed test use `--modes encode,transcode,transcode,decode --sessions 1,2,4 --pace-uploads --delay-ms 12`.
+The first upload follows the source clock. In concurrent runs each media
+reply to the last client incurs the specified delay. This applies backpressure
+without delaying protocol acknowledgements deliberately. Add `--realtime-encode`
+to request VideoToolbox's RealTime hint or `--realtime` to pace every source.
+On a separate test Mac, stage `bench_sustained.py`, `media_relay.py` and
+`run_transport_regressions.py` together and pass explicit binary paths.
+After each batch a fresh handshake verifies that all measured session slots
+were released. This check runs outside the shared client interval.
+
+Aggregate fps divides completed frames by the interval from first client start
+to last client exit. Compare per-client rates alongside it. The daemon logs
+`peak_pending` for live input submissions, including work waiting for reorder
+or socket delivery. This count differs from physical pixel buffer allocations.
+`first_output_ms` includes preroll, `steady_fps` and `max_gap_ms` describe
+completed sends, and `drain_ms` spans FLUSH to DONE. `over_budget` counts
+encode submissions taking longer than one nominal frame period through send.
+A pipeline can sustain the frame rate while exceeding that latency budget.
+Only delivered pictures contribute latency samples. Older binaries that
+matched inputs in FIFO order can overstate latency after a trim or seek.
 
 ## Accurate packet-transcode seeking
 

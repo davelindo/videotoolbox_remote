@@ -74,7 +74,7 @@ final class StubCodecSession: CodecSession {
         return PacketEnvelope(pts: pts, dts: dts, dur: dur)
     }
 
-    func handleFrameMessage(_ payload: Data) throws {
+    func handleFrameMessage(_ payload: Data, submission: MediaSubmission) throws {
         guard let configuration = config else { throw VTRemotedError.protocolViolation("FRAME before CONFIGURE") }
         guard configuration.mode == .encode else { return }
 
@@ -164,10 +164,10 @@ final class StubCodecSession: CodecSession {
         writer.writeBE(UInt32(annexB.count))
         writer.write(annexB)
 
-        try send(.packet, [writer.data])
+        try send(.packet, [writer.data], submission)
     }
 
-    func handlePacketMessage(_ payload: Data) throws {
+    func handlePacketMessage(_ payload: Data, submission: MediaSubmission) throws {
         guard let configuration = config else { throw VTRemotedError.protocolViolation("PACKET before CONFIGURE") }
         guard configuration.mode == .decode || configuration.mode == .transcode else { return }
         let packet = try decodePacketEnvelope(payload)
@@ -180,7 +180,7 @@ final class StubCodecSession: CodecSession {
             writer.writeBE(UInt32(1))
             writer.writeBE(UInt32(4))
             writer.write(Data([0x00, 0x00, 0x00, 0x01]))
-            try send(.packet, [writer.data])
+            try send(.packet, [writer.data], submission)
             return
         }
 
@@ -211,7 +211,7 @@ final class StubCodecSession: CodecSession {
         writer.writeBE(UInt32(uvPlane.count))
         writer.write(uvPlane)
 
-        try send(.frame, [writer.data])
+        try send(.frame, [writer.data], submission)
     }
 
     func flush() throws {}

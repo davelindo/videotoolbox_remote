@@ -24,15 +24,17 @@ final class ClientHandlerTests: XCTestCase {
             self.stage = stage
         }
         func configure(_ configuration: SessionConfiguration) throws -> Data { Data() }
-        func handlePacketMessage(_ payload: Data) throws { try handleFrameMessage(payload) }
-        func handleFrameMessage(_ payload: Data) throws {
+        func handlePacketMessage(_ payload: Data, submission: MediaSubmission) throws {
+            try handleFrameMessage(payload, submission: submission)
+        }
+        func handleFrameMessage(_ payload: Data, submission: MediaSubmission) throws {
             callbacks.enter()
             DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) { [self] in
                 defer { callbacks.leave() }
                 if stage == "output-send" {
-                    try? sender(.packet, [Data(count: 4 * 1024 * 1024)])
+                    try? sender(.packet, [Data(count: 4 * 1024 * 1024)], submission)
                 } else {
-                    try? sender(.error, [ErrorResponse(code: 2, message: "injected \(stage) failure").encode()])
+                    try? sender(.error, [ErrorResponse(code: 2, message: "injected \(stage) failure").encode()], nil)
                 }
             }
         }
@@ -78,12 +80,12 @@ final class ClientHandlerTests: XCTestCase {
             self.callbackFailure = callbackFailure
         }
         func configure(_ configuration: SessionConfiguration) throws -> Data { Data() }
-        func handleFrameMessage(_ payload: Data) throws { }
-        func handlePacketMessage(_ payload: Data) throws { }
+        func handleFrameMessage(_ payload: Data, submission: MediaSubmission) throws { }
+        func handlePacketMessage(_ payload: Data, submission: MediaSubmission) throws { }
         func shutdown() { }
         func flush() throws {
             if callbackFailure {
-                try sender(.error, [ErrorResponse(code: 2, message: "injected callback failure").encode()])
+                try sender(.error, [ErrorResponse(code: 2, message: "injected callback failure").encode()], nil)
             } else {
                 throw VTRemotedError.protocolViolation("injected flush failure")
             }
@@ -285,7 +287,7 @@ final class ClientHandlerTests: XCTestCase {
             ),
             sessionFactory: { _ in
                 XCTFail("session should not be created when requested wire compression is unavailable")
-                return StubCodecSession(sender: { _, _ in })
+                return StubCodecSession(sender: { _, _, _ in })
             }
         )
         handler.run()
@@ -309,7 +311,7 @@ final class ClientHandlerTests: XCTestCase {
             expectedToken: "",
             sessionFactory: { _ in
                 XCTFail("session should not be created for an invalid mode")
-                return StubCodecSession(sender: { _, _ in })
+                return StubCodecSession(sender: { _, _, _ in })
             }
         )
         handler.run()
@@ -331,7 +333,7 @@ final class ClientHandlerTests: XCTestCase {
             maxMessageBytes: 32,
             sessionFactory: { _ in
                 XCTFail("session should not be created for an oversized CONFIGURE")
-                return StubCodecSession(sender: { _, _ in })
+                return StubCodecSession(sender: { _, _, _ in })
             }
         )
         handler.run()

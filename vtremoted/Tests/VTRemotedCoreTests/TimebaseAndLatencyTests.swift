@@ -5,36 +5,50 @@ final class TimebaseAndLatencyTests: XCTestCase {
     func testConcurrentStatsUpdatesAndSnapshots() {
         let stats = LockedClientStats()
         DispatchQueue.concurrentPerform(iterations: 1000) { _ in
-            stats.update { $0.framesIn += 1; $0.recordSubmit() }
+            let input = MediaSubmission(stats, frame: true)
             _ = stats.snapshot()
-            stats.update { $0.packetsOut += 1; $0.recordOutput() }
+            stats.update { $0.packetsOut += 1; $0.recordOutput(submittedAt: input.started) }
         }
         let result = stats.snapshot()
         XCTAssertEqual(result.framesIn, 1000)
         XCTAssertEqual(result.packetsOut, 1000)
         XCTAssertEqual(result.latency.sampleCount, 1000)
-        XCTAssertTrue(result.latency.isEmpty)
+        XCTAssertEqual(result.pending, 0)
     }
 
-    func testWrappedLatencyQueueGrowsInFIFOOrder() {
-        var tracker = LatencyTracker(initialCapacity: 2)
-        tracker.submit(at: 100)
-        tracker.submit(at: 200)
-        tracker.output(at: 300)
-        tracker.submit(at: 400)
-        tracker.submit(at: 500)
-        tracker.output(at: 600)
-        tracker.output(at: 700)
-        tracker.output(at: 800)
-        XCTAssertEqual(tracker.sampleCount, 4)
-        XCTAssertEqual(tracker.sumNanoseconds, 1200)
-        XCTAssertEqual(tracker.maxNanoseconds, 400)
-        XCTAssertTrue(tracker.isEmpty)
-        for index in 0..<100 { tracker.submit(at: UInt64(index + 1000)) }
-        for _ in 0..<50 { tracker.discardOne() }
-        for index in 0..<50 { tracker.output(at: UInt64(index + 2050)) }
-        XCTAssertEqual(tracker.sumNanoseconds, 51200)
-        XCTAssertTrue(tracker.isEmpty)
+    func testSourceGapDoesNotCountAgainstLaterSubmissionBudgets() {
+        var stats = ClientStats()
+        stats.nominalFPS = 25
+        for (start, end): (UInt64, UInt64) in [(0, 40_000_000), (50_000_000, 91_000_000), (600_000_000, 610_000_000)] {
+            stats.packetsOut += 1
+            stats.recordOutput(submittedAt: start, at: end)
+        }
+        stats.recordOutput(submittedAt: nil, at: 630_000_000)
+        XCTAssertTrue(stats.summary(mode: .encode).contains("over_budget=1"))
+        XCTAssertEqual(stats.latency.sampleCount, 3)
+    }
+
+    func testPrerollAndReorderedDelivery() {
+        let stats = LockedClientStats()
+        _ = MediaSubmission(stats, frame: false, at: 0) // discarded preroll
+        let earlier = MediaSubmission(stats, frame: false, at: 1_000_000_000)
+        let later = MediaSubmission(stats, frame: false, at: 1_002_000_000)
+        stats.update {
+            $0.packetsOut = 2
+            $0.recordOutput(submittedAt: later.started, at: 1_004_000_000)
+            $0.recordFlush(at: 1_005_000_000)
+            $0.recordOutput(submittedAt: earlier.started, at: 1_014_000_000)
+            $0.recordDone(at: 1_016_000_000)
+        }
+        let result = stats.snapshot()
+        XCTAssertEqual(result.peakPending, 2)
+        XCTAssertEqual(result.latency.sampleCount, 2)
+        XCTAssertEqual(result.latency.averageMilliseconds, 8)
+        XCTAssertEqual(result.latency.percentileMilliseconds(0.95), 14)
+        let summary = result.summary(mode: .transcode)
+        for field in ["first_output_ms=1004.000", "steady_fps=100.000", "max_gap_ms=10.000", "drain_ms=11.000"] {
+            XCTAssertTrue(summary.contains(field), summary)
+        }
     }
 
     func testTimebaseTicksRoundTrip() {
@@ -83,8 +97,7 @@ final class TimebaseAndLatencyTests: XCTestCase {
 
     func testLatencyTrackerAverageAndMax() {
         var tracker = LatencyTracker()
-        tracker.submit(at: 1000)
-        tracker.output(at: 2000)
+        tracker.record(submittedAt: 1000, completedAt: 2000)
         XCTAssertEqual(tracker.averageMilliseconds, 0.001)
         XCTAssertEqual(tracker.maxMilliseconds, 0.001)
     }

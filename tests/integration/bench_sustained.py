@@ -7,6 +7,7 @@ gates and JSON results. Latencies are server submission-to-send measurements.
 
 import argparse
 import concurrent.futures
+from contextlib import nullcontext
 import hashlib
 import json
 import math
@@ -18,6 +19,9 @@ import socket
 import statistics
 import subprocess
 import time
+
+from media_relay import relay
+from run_transport_regressions import hello, read_message
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -130,6 +134,25 @@ def aggregate_metrics(runs):
     return metrics
 
 
+def shared_rate(clients):
+    elapsed = max(c["finished"] for c in clients) - min(c["started"] for c in clients)
+    return elapsed, sum(c["frames"] for c in clients) / elapsed
+
+
+def slots_released(port):
+    # HELLO_ACK ends with two big-endian session counts. A new client
+    # should be the only active session once the measured clients exit.
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        with socket.create_connection(("127.0.0.1", port), 2) as peer:
+            peer.sendall(hello())
+            kind, ack = read_message(peer)
+            if kind == 2 and len(ack) >= 5 and ack[0] == 0 and int.from_bytes(ack[-2:], "big") == 1:
+                return True
+        time.sleep(0.05)
+    return False
+
+
 def run_batch(args, variant, label, sessions, depth, frame_counts, directory):
     directory.mkdir()
     frame_counts = [
@@ -189,16 +212,21 @@ def run_batch(args, variant, label, sessions, depth, frame_counts, directory):
                         raise RuntimeError("test daemon did not listen")
                     time.sleep(0.02)
 
-            def client(index):
+            def client(index, endpoint):
                 mode = args.modes[index % len(args.modes)]
                 input_path = args.output / f"input-{frame_counts[index]}.mkv"
                 output = directory / f"{index}-{mode}.mkv"
                 progress = directory / f"{index}-{mode}.progress"
                 codec = args.codec
-                remote = ["-vt_remote_host", f"127.0.0.1:{port}"]
+                remote = ["-vt_remote_host", f"127.0.0.1:{endpoint}"]
                 command = [ffmpeg, "-hide_banner", "-v", "info", "-xerror", "-nostdin", "-y"]
-                if args.realtime:
-                    command += ["-re"]
+                if args.realtime or (args.pace_uploads and mode == "encode"):
+                    # FFmpeg treats zero as its default half-second burst.
+                    command += ["-re", "-readrate_initial_burst", "0.001"]
+                if args.pace_uploads and mode == "encode":
+                    # Frame-threaded local decode can deliver a burst followed
+                    # by a long gap even when the demuxer is paced.
+                    command += ["-threads:v", "1"]
                 if mode == "decode":
                     command += [
                         "-c:v",
@@ -223,6 +251,7 @@ def run_batch(args, variant, label, sessions, depth, frame_counts, directory):
                         "-c:v",
                         f"{codec}_videotoolbox_remote",
                         *remote,
+                        *(["-realtime", "1"] if args.realtime_encode else []),
                         "-vt_remote_inflight",
                         str(depth),
                         "-vt_remote_wire_compression",
@@ -237,7 +266,7 @@ def run_batch(args, variant, label, sessions, depth, frame_counts, directory):
                     ]
                 elif mode == "transcode":
                     bsf = (
-                        f"vtremote_transcode=vt_remote_host=127.0.0.1:vt_remote_port={port}"
+                        f"vtremote_transcode=vt_remote_host=127.0.0.1:vt_remote_port={endpoint}"
                         f":vt_remote_out_codec={codec}:vt_remote_pix_fmt={2 if args.ten_bit else 1}"
                         f":vt_remote_bitrate={args.bitrate_bits}:vt_remote_max_b_frames=0"
                     )
@@ -248,7 +277,8 @@ def run_batch(args, variant, label, sessions, depth, frame_counts, directory):
                 with (directory / f"{index}-{mode}.log").open("w") as client_log:
                     process = subprocess.Popen(command, stdout=client_log, stderr=subprocess.STDOUT)
                     usage = reap(process, timeout=max(180, args.min_seconds * 5))
-                elapsed = time.monotonic() - started
+                finished = time.monotonic()
+                elapsed = finished - started
                 counts = re.findall(
                     r"^frame=(\d+)$", progress.read_text() if progress.exists() else "", re.M
                 )
@@ -256,6 +286,9 @@ def run_batch(args, variant, label, sessions, depth, frame_counts, directory):
                 return {
                     "session": index,
                     "mode": mode,
+                    "started": started,
+                    "finished": finished,
+                    "reply_delay_ms": args.delay_ms if endpoint != port else 0,
                     "frames": observed,
                     "expected_frames": frame_counts[index],
                     "seconds": elapsed,
@@ -265,22 +298,28 @@ def run_batch(args, variant, label, sessions, depth, frame_counts, directory):
                     **usage,
                 }
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=sessions) as executor:
-                clients = list(executor.map(client, range(sessions)))
+            delay = args.delay_ms if sessions > 1 else 0
+            peer = relay("127.0.0.1", port, delay) if delay else nullcontext(port)
+            endpoints = [port] * (sessions - 1)
+            with peer as last, concurrent.futures.ThreadPoolExecutor(max_workers=sessions) as executor:
+                clients = list(executor.map(client, range(sessions), [*endpoints, last]))
             # Session summaries are written after the last callback returns.
             deadline = time.monotonic() + 3
             while time.monotonic() < deadline:
-                if len(summaries(server_log.read_text())[0]) >= sessions:
+                rows = summaries(server_log.read_text())[0]
+                if sum(s.get("frames_in", s.get("packets_in", 0)) > 0 for s in rows) >= sessions:
                     break
                 time.sleep(0.02)
+            recovered = slots_released(port)
         finally:
             server.terminate()
             server_usage = reap(server, timeout=5)
-    server_sessions, stages, buffers = summaries(server_log.read_text())
+    server_text = server_log.read_text()
+    server_sessions, stages, buffers = summaries(server_text)
     # FFmpeg may open a decoder for probing and close it before the real run.
     server_sessions = [s for s in server_sessions if s.get("frames_in", s.get("packets_in", 0)) > 0]
     stages = [s for s in stages if s.get("planes", 0) > 0]
-    correct = True
+    correct = recovered and len(server_sessions) == sessions
     for client in clients:
         validation = {
             "count_matches": client["frames"] == client["expected_frames"],
@@ -316,6 +355,7 @@ def run_batch(args, variant, label, sessions, depth, frame_counts, directory):
         client["validation"] = validation
         correct &= client["exit_code"] == 0 and validation["count_matches"]
     rates = [client["fps"] for client in clients]
+    wall_seconds, throughput = shared_rate(clients)
     return {
         "variant": label,
         "sessions": sessions,
@@ -323,11 +363,14 @@ def run_batch(args, variant, label, sessions, depth, frame_counts, directory):
         "requested_frames": frame_counts,
         "clients": clients,
         "server": server_usage,
+        "slots_released": recovered,
         "server_sessions": server_sessions,
         "decode_stages": stages,
         "decode_buffers": buffers,
         "correct": bool(correct),
-        "aggregate_fps": sum(rates),
+        "hardware": re.findall(r"(?:DECODE|ENCODE) codec=\S+ hardware=\S+", server_text),
+        "wall_seconds": wall_seconds,
+        "aggregate_fps": throughput,
         "raw_fps_fairness": sum(rates) ** 2 / (len(rates) * sum(rate**2 for rate in rates))
         if any(rates)
         else 0,
@@ -355,6 +398,11 @@ def main():
     parser.add_argument("--codec", choices=("h264", "hevc"), default="hevc")
     parser.add_argument("--bitrate", default="20M")
     parser.add_argument("--realtime", action="store_true")
+    parser.add_argument("--pace-uploads", action="store_true", help="Pace only raw encode clients")
+    parser.add_argument("--realtime-encode", action="store_true",
+                        help="Request the VideoToolbox RealTime hint on encode clients")
+    parser.add_argument("--delay-ms", type=float, default=0,
+                        help="Delay each media reply to the last client in concurrent batches")
     parser.add_argument(
         "--synthetic", action="store_true", help="Label generated fixtures honestly in results"
     )
@@ -364,6 +412,10 @@ def main():
     args = parser.parse_args()
     args.input = args.input.resolve()
     args.output = args.output.resolve()
+    if any((p / ".git").exists() for p in (args.output, *args.output.parents)):
+        parser.error("keep benchmark captures outside Git")
+    if not math.isfinite(args.delay_ms) or args.delay_ms < 0:
+        parser.error("delay must be finite and nonnegative")
     args.modes = args.modes.split(",")
     args.sessions = [int(value) for value in args.sessions.split(",")]
     args.depths = [int(value) for value in args.depths.split(",")]
@@ -390,13 +442,9 @@ def main():
             args.baseline_daemon or args.daemon,
         )
     args.output.mkdir(parents=True, exist_ok=False)
-    metadata = {
-        "host": platform.node(),
-        "platform": platform.platform(),
-        "machine": platform.machine(),
-        "cpu_count": os.cpu_count(),
-        "link_mbps": args.link_mbps,
-        "transport": "loopback",
+    # Staging a matched binary pair on a test Mac only requires the runner
+    # and its relay. Record their hashes even outside a source checkout.
+    source = {
         "source_commit": subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
         ).strip(),
@@ -409,6 +457,17 @@ def main():
                 ["git", "ls-files", "--others", "--exclude-standard"], cwd=ROOT, text=True
             ).splitlines()
         },
+    } if (ROOT / ".git").exists() else {}
+    metadata = {
+        **source,
+        "runner": identity(__file__),
+        "relay": identity(Path(__file__).with_name("media_relay.py")),
+        "host": platform.node(),
+        "platform": platform.platform(),
+        "machine": platform.machine(),
+        "cpu_count": os.cpu_count(),
+        "link_mbps": args.link_mbps,
+        "transport": "loopback",
         "fixture": {
             **identity(args.input),
             "source": args.fixture_source,
@@ -419,7 +478,8 @@ def main():
             label: {"ffmpeg": identity(paths[0]), "daemon": identity(paths[1])}
             for label, paths in variants.items()
         },
-        "latency_definition": "server FIFO submission through completed socket send; logarithmic upper bounds <=4.5% error",
+        "latency_definition": "submission to completed send per retained picture (legacy baselines use FIFO)",
+        "fps_definition": "completed frames divided by elapsed time from first client start to last exit",
         "fairness_definition": "Jain index of raw client fps; compare like workloads, mixed modes have different costs",
         "rss_definition": "process lifetime peak; sum of client peaks is an upper bound, not a simultaneous measurement",
         "parameters": {

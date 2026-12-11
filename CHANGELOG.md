@@ -7,6 +7,19 @@ The non-version `nightly` tag is intentionally excluded.
 
 ## [Unreleased]
 
+## [v0.10.37] - 2026-12-11
+
+### Fixed
+- Keep captions and typed side data attached to the correct decode submission when packets share a presentation timestamp.
+- Count latency samples for retained pictures after seeks, preroll and dropped frames.
+- Measure aggregate throughput over the shared elapsed time of concurrent benchmark runs.
+- Remux the VA-API smoke test output through MPEG-TS so Matroska receives codec headers before writing its first frame. Check that all 30 frames decode.
+- Use prebuilt dependencies on Intel macOS CI to avoid timeouts building the toolchain from source.
+
+### Added
+- A hardware qualification runner for matching FFmpeg and vtremoted builds, covering repeated timestamps, seeks, audio sync, HEVC leading pictures, padded uploads and HDR.
+- Tests for delayed OBS replies during recording and stop, native Plex stream copy and remote transcodes with isolated audit logs, and raw frame transport over a physical link.
+
 ## [v0.10.36] - 2026-12-09
 
 ### Changed

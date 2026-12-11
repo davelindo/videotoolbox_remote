@@ -5,10 +5,10 @@ public protocol CodecSession: AnyObject {
     func configure(_ configuration: SessionConfiguration) throws -> Data
 
     /// Handle a FRAME message (client->server) in encode mode.
-    func handleFrameMessage(_ payload: Data) throws
+    func handleFrameMessage(_ payload: Data, submission: MediaSubmission) throws
 
     /// Handle a PACKET message (client->server) in decode mode.
-    func handlePacketMessage(_ payload: Data) throws
+    func handlePacketMessage(_ payload: Data, submission: MediaSubmission) throws
 
     func flush() throws
     func shutdown()
@@ -17,10 +17,10 @@ public protocol CodecSession: AnyObject {
 /// Optional hot-path interface for implementations that can stream large message payloads
 /// without materializing the whole payload in a single `Data`.
 protocol StreamingCodecSession: CodecSession {
-    func handleFrameStream(streamIO: VTRStreamIO, length: Int) throws
+    func handleFrameStream(streamIO: VTRStreamIO, length: Int, submission: MediaSubmission) throws
 }
 
-public typealias MessageSender = (VTRMessageType, [Data]) throws -> Void
+public typealias MessageSender = (VTRMessageType, [Data], MediaSubmission?) throws -> Void
 
 public enum CodecSessionFactory {
     public static func make(sender: @escaping MessageSender) -> CodecSession {

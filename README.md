@@ -37,44 +37,42 @@ A two-core Intel NUC feeding an M2 over Thunderbolt reached **51.2 fps for 4K NV
 
 The [capture guide](docs/capture-and-encode.md#raw-frame-transport) includes the measured matrix, bandwidth requirements and compression settings. The source application receives the encoded packets and handles recording or broadcast, audio and muxing.
 
-## Quick start: remote FFmpeg encoding
+## Quick start with an H.264 or HEVC file
 
 Download matching archives from the [latest release](https://github.com/davelindo/videotoolbox_remote/releases/latest) and check their SHA-256 checksums. On an Apple Silicon Mac:
 
 ```bash
 tar -xzf vtremoted-macos-arm64.tar.gz
 brew install lz4 zstd
-# Bind to the Mac's private LAN address. Use a token or tunnel when sharing it.
-./vtremoted/vtremoted --listen 192.168.1.20:5555 --log-level 1
+# Set MAC_HOST to the Mac's private network address on both machines.
+./vtremoted/vtremoted --listen "${MAC_HOST}:5555" --log-level 1
 ```
 
-On a Linux x86_64 FFmpeg client:
+On a Linux x86_64 client, send compressed video to the Mac for decode and HEVC encoding. FFmpeg keeps the files, other streams and muxing local.
 
 ```bash
 mkdir -p ffmpeg-client
 tar -xzf ffmpeg-linux-x86_64.tar.gz -C ffmpeg-client
-./ffmpeg-client/ffmpeg -i input.mkv \
-  -c:v h264_videotoolbox_remote \
-  -vt_remote_host 192.168.1.20:5555 \
-  -b:v 6M -c:a copy -c:s copy \
-  output.mkv
-```
-
-Replace the example IP with your Mac's address. The daemon defaults to loopback if `--listen` is omitted. Tokens authenticate but do not encrypt traffic; use an SSH tunnel or VPN on untrusted networks. See [security](docs/security.md).
-
-### Packet transcoding for batch jobs
-
-For H.264/HEVC input that needs only supported server-side video operations, send compressed packets to the Mac and receive compressed HEVC output:
-
-```bash
 ./ffmpeg-client/ffmpeg -i input.mkv -map 0 -c copy \
   -vt_remote_transcode:v:0 \
-  -vt_remote_host 192.168.1.20 -vt_remote_port 5555 \
+  -vt_remote_host "$MAC_HOST" -vt_remote_port 5555 \
   -vt_remote_out_codec:v:0 hevc -b:v:0 6M \
   output.mkv
 ```
 
-The Mac handles video decode, optional resize/pixel-format conversion and encode. Files, audio, subtitles and muxing stay on the client. Arbitrary FFmpeg filters are not offloaded by packet mode; use remote encoding after local decode/filtering when needed.
+The daemon defaults to loopback if `--listen` is omitted. Tokens authenticate but do not encrypt traffic. Use an SSH tunnel or VPN on untrusted networks. See [security](docs/security.md).
+
+### Live sources and local filters
+
+When a camera or a local filter produces frames, use the remote encoder. This example flips the video locally and sends the resulting frames to the Mac.
+
+```bash
+./ffmpeg-client/ffmpeg -i input.mkv -vf hflip \
+  -c:v h264_videotoolbox_remote -vt_remote_host "${MAC_HOST}:5555" \
+  -b:v 6M -c:a copy -c:s copy filtered.mkv
+```
+
+Use the [capture guide](docs/capture-and-encode.md#choose-wire-compression-for-the-link) to measure upload and return compression separately on your link.
 
 ## Downloads and platform support
 

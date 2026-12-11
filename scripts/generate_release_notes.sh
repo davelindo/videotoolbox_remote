@@ -98,19 +98,19 @@ See the [Plex guide](${plex_url}), [VA-API guide](${vaapi_url}), and [OBS guide]
 \`\`\`bash
 tar -xzf vtremoted-macos-arm64.tar.gz
 brew install lz4 zstd
-# Replace the example with the Mac's private LAN address. See the security guide for tokens/tunnels.
-./vtremoted/vtremoted --listen "<MAC_IP>:5555" --log-level 1
+# Set MAC_HOST to the Mac's private network address on both machines.
+./vtremoted/vtremoted --listen "\${MAC_HOST}:5555" --log-level 1
 \`\`\`
 
-4. Run a remote encode from the client:
+4. Transcode H.264 or HEVC video on the Mac from a Linux x86_64 client:
 
 \`\`\`bash
 mkdir -p ffmpeg-client
 tar -xzf ffmpeg-linux-x86_64.tar.gz -C ffmpeg-client
-./ffmpeg-client/ffmpeg -i input.mkv \\
-  -c:v h264_videotoolbox_remote \\
-  -vt_remote_host <MAC_IP>:5555 \\
-  -b:v 6000k \\
+./ffmpeg-client/ffmpeg -i input.mkv -map 0 -c copy \\
+  -vt_remote_transcode:v:0 \\
+  -vt_remote_host "\$MAC_HOST" -vt_remote_port 5555 \\
+  -vt_remote_out_codec:v:0 hevc -b:v:0 6M \\
   output.mkv
 \`\`\`
 

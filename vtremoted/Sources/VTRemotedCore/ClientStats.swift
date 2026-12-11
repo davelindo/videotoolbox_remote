@@ -13,16 +13,57 @@ public struct ClientStats: Sendable {
     public var lastReportBytesIn: Int64 = 0
     public var lastReportBytesOut: Int64 = 0
 
-    public mutating func recordSubmit() {
-        latency.submit(at: DispatchTime.now().uptimeNanoseconds)
+    private var firstInput: UInt64?
+    private var firstOutput: UInt64?
+    private var lastOutput: UInt64?
+    private var maxGap: UInt64 = 0
+    var nominalFPS: Double?
+    private var missedDeadlines = 0
+    private var flushStarted: UInt64?
+    private var drain: UInt64?
+    fileprivate(set) var pending = 0
+    private(set) var peakPending = 0
+
+    mutating func recordSubmit(at now: UInt64) {
+        if firstInput == nil { firstInput = now }
+        pending += 1
+        peakPending = max(peakPending, pending)
     }
 
-    public mutating func recordOutput() {
-        latency.output(at: DispatchTime.now().uptimeNanoseconds)
+    mutating func recordOutput(submittedAt start: UInt64?, at now: UInt64 = DispatchTime.now().uptimeNanoseconds) {
+        if firstOutput == nil { firstOutput = now }
+        if let lastOutput { maxGap = max(maxGap, now - lastOutput) }
+        // A source stall can open a delivery gap. It must not make all
+        // subsequent pictures look late. Budget each submission separately.
+        if let nominalFPS, let start, now >= start, Double(now - start) * nominalFPS > 1e9 {
+            missedDeadlines += 1
+        }
+        lastOutput = now
+        if let start { latency.record(submittedAt: start, completedAt: now) }
     }
 
-    public mutating func discard() {
-        latency.discardOne()
+    mutating func recordFlush(at now: UInt64 = DispatchTime.now().uptimeNanoseconds) {
+        flushStarted = now
+    }
+
+    mutating func recordDone(at now: UInt64 = DispatchTime.now().uptimeNanoseconds) {
+        if let flushStarted { drain = now - flushStarted }
+    }
+
+    private var deliverySummary: String {
+        var result = " peak_pending=\(peakPending)"
+        if let nominalFPS {
+            result += String(format: " nominal_fps=%.3f over_budget=%d", nominalFPS, missedDeadlines)
+        }
+        if let firstInput, let firstOutput {
+            result += String(format: " first_output_ms=%.3f", Double(firstOutput - firstInput) / 1e6)
+            if let lastOutput, lastOutput > firstOutput {
+                let fps = Double(framesOut + packetsOut - 1) * 1e9 / Double(lastOutput - firstOutput)
+                result += String(format: " steady_fps=%.3f max_gap_ms=%.3f", fps, Double(maxGap) / 1e6)
+            }
+        }
+        if let drain { result += String(format: " drain_ms=%.3f", Double(drain) / 1e6) }
+        return result
     }
 
     private static func mbps(bytes: Int64, elapsedSeconds: Double) -> Double {
@@ -63,7 +104,7 @@ public struct ClientStats: Sendable {
             format: " latency_samples=%llu server_p50_ms=%.3f server_p95_ms=%.3f server_p99_ms=%.3f",
             latency.sampleCount, latency.percentileMilliseconds(0.50),
             latency.percentileMilliseconds(0.95), latency.percentileMilliseconds(0.99)
-        ) + " latency_histogram=\(latency.histogramSummary)"
+        ) + " latency_histogram=\(latency.histogramSummary)" + deliverySummary
 
         switch mode {
         case .encode:
@@ -89,7 +130,25 @@ public struct ClientStats: Sendable {
     }
 }
 
-/// Protects counters and the latency queue together; logging uses detached snapshots.
+/// Follow the input through the codec, including reorder queues. A trim, failure
+/// or dropped picture releases its place without creating a latency sample.
+public final class MediaSubmission: Sendable {
+    let started: UInt64
+    private let stats: LockedClientStats
+
+    init(_ stats: LockedClientStats, frame: Bool, at now: UInt64 = DispatchTime.now().uptimeNanoseconds) {
+        started = now
+        self.stats = stats
+        stats.update {
+            if frame { $0.framesIn += 1 } else { $0.packetsIn += 1 }
+            $0.recordSubmit(at: now)
+        }
+    }
+
+    deinit { stats.update { $0.pending -= 1 } }
+}
+
+/// Protects counters together. Logging uses detached snapshots.
 public final class LockedClientStats: @unchecked Sendable {
     private let lock = NSLock()
     private var value = ClientStats()

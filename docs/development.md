@@ -105,6 +105,7 @@ export VTREMOTED="$PWD/vtremoted/.build/release/vtremoted"
 - **`run_all.sh`**: Standard integration suite.
 - **`performance.py`**: Current Intel VA-API, CPU fast/medium, local VideoToolbox and remote VideoToolbox comparison using Big Buck Bunny and FFmpeg signals.
 - **`bench_vtremote.sh`**: Perform encoding/transcoding benchmarks.
+- Use [the hardware qualification runner]({{ site.repository_url }}/blob/main/tests/integration/README.md#qualify-a-release-pair) on a Mac before promoting a candidate. It checks the chosen FFmpeg and daemon together and verifies hardware use.
 - **`bench_sustained.py`**: Repeated natural-video and 1/2/4-session comparisons with identities, resource use, merged latency percentiles, counts and decode validation. See the [runner instructions]({{ site.repository_url }}/blob/main/tests/integration/README.md).
 - **`run_transport_regressions.py`**, **`run_decode_duplex.py`**, **`run_session_reset.sh`**: Deadline, completion, simultaneous transport and codec context-reuse regressions.
 - **`run_vtremoted_roundtrip.sh`**: Verify H.264/HEVC roundtrip correctness.

@@ -59,7 +59,45 @@ On Thunderbolt networking or fast Ethernet, **None** sends raw frames directly a
 
 These are frame payload rates before network headers. NV12 uses 1.5 bytes per pixel; P010 uses 3. Thunderbolt networking presents an IP interface: use the Mac's address on that link as the endpoint.
 
-At log level 2, `vtremoted` reports the requested and effective socket-buffer sizes. The OS can cap the request; on macOS, inspect `sysctl kern.ipc.maxsockbuf`. Use these values and the link's bandwidth-delay product when tuning system buffer limits.
+### Measure your own link
+
+For a file that only needs decode, resize and encoding, start with [packet
+transcoding](getting-started.html#packet-transcoding-for-batch-jobs). For live
+input or local filters, run this optional check on the source machine. Use a
+representative H.264 or HEVC clip at the intended resolution and bit depth.
+The example assumes a private test endpoint and Python 3.11+ on Linux or macOS.
+Run it from the checkout with the release FFmpeg and ffprobe on your path.
+
+```bash
+python3 tests/integration/bench_transport.py --host "${MAC_HOST}:5555" \
+  --input sample.mp4 --format nv12 --fps 30 --frames 90
+```
+
+Use `--format p010le` with HEVC Main 10. The check prepares a short raw
+sample in temporary storage, then tests upload and decoder return separately.
+It reports measured fps, headroom, client CPU milliseconds per frame, the
+raw-to-wire byte ratio and traffic at the requested rate. Upload timing
+excludes local decode. Return timing ends at an FFmpeg frame sink. A real
+filter or capture application can add work.
+
+The suggested commands favor the lowest client CPU cost among modes with
+at least 10% headroom. A tighter result gets a warning. If no setting keeps
+up in either direction the check exits with status 1. Use `--upload-wire none`
+or `--return-wire lz4` to pin a direction. `--limit-mbps 480` adds a local
+rate-limited relay for a constrained-link experiment. Its overhead is included
+in elapsed time and excluded from FFmpeg CPU time. The check leaves client
+and server defaults unchanged.
+
+### Share a Mac with background jobs
+
+When capture latency matters, try `-re` **before the file input** on competing
+FFmpeg conversions. It paces those files at their recorded rate. Leave live
+devices on their own clock. Check `server_p95_ms` and `over_budget` in the
+encode summary. A stream can average 30 fps while individual frames take
+longer than 33 ms to return. The encoder's `-realtime 1` hint alone does
+not pace background work.
+
+At log level 2, `vtremoted` reports the requested and effective socket-buffer sizes. The OS can cap the request. On macOS, inspect `sysctl kern.ipc.maxsockbuf` when tuning system buffer limits.
 
 ## Filter locally, encode remotely
 

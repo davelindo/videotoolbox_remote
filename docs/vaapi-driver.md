@@ -55,6 +55,11 @@ VGEM availability depends on the host kernel; some NAS kernels omit it. Choose t
 
 ## Encode with stock FFmpeg
 
+The driver sends parameter sets with the encoded frames. Some FFmpeg builds
+require those headers before writing Matroska and can fail before connecting
+to the Mac. Write MPEG-TS first, then remux to Matroska without re-encoding.
+These examples assume MPEG-TS-compatible audio such as AAC.
+
 H.264 with local software decode and NV12 upload:
 
 ```bash
@@ -62,7 +67,8 @@ ffmpeg -init_hw_device vaapi=remote:/dev/dri/renderD128 \
   -filter_hw_device remote -i input.mkv \
   -vf format=nv12,hwupload \
   -c:v h264_vaapi -bf 0 -b:v 6M -c:a copy \
-  output.mkv
+  output.ts
+ffmpeg -i output.ts -map 0:v -map '0:a?' -c copy output.mkv
 ```
 
 HEVC Main 10 with P010 upload:
@@ -72,7 +78,8 @@ ffmpeg -init_hw_device vaapi=remote:/dev/dri/renderD128 \
   -filter_hw_device remote -i input.mkv \
   -vf format=p010le,hwupload \
   -c:v hevc_vaapi -profile:v main10 -bf 0 -b:v 6M -c:a copy \
-  output-main10.mkv
+  output-main10.ts
+ffmpeg -i output-main10.ts -map 0:v -map '0:a?' -c copy output-main10.mkv
 ```
 
 Keep scale, deinterlace or tone mapping before `hwupload`. The driver has no VPP pipeline and accepts software-uploaded surfaces rather than another GPU's DMA-BUF frames. Raw-frame transport can become the limiting factor at high resolutions; see [Performance](performance.html).
