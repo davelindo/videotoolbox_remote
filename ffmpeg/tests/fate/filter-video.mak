@@ -597,6 +597,40 @@ fate-filter-bitplanenoise-%: CMD = framecrc -lavfi "$(call FATE_TSRC2,$(call FAT
 FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT BM3D) += fate-filter-bm3d-fast-yuva420p
 fate-filter-bm3d-fast-yuva420p: CMD = framecrc -lavfi "$(call FATE_TSRC2,yuva420p,32x32),bm3d=sigma=10:block=8:bstep=8,scale" -pix_fmt yuva420p
 
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT CIESCOPE) += $(addprefix fate-filter-ciescope-, luv-rgb24 ucs-rgba64 xyy-rgba xyy-rgb48)
+fate-filter-ciescope-%: CMD = framecrc -lavfi "$(call FATE_TSRC2,$(call FATE_TARGET_WORD,5)),ciescope=fill=0:s=256:$(OPTS),scale" -pix_fmt rgba64le
+fate-filter-ciescope-luv-rgb24:  OPTS = cie=luv:system=smpte:gamuts=uhdtv:showwhite=1
+fate-filter-ciescope-ucs-rgba64: OPTS = cie=ucs:system=ebu:gamuts=hdtv
+fate-filter-ciescope-xyy-rgba fate-filter-ciescope-xyy-rgb48: OPTS = system=widergb:gamuts=cie1931+apple
+
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT COLORBALANCE) += fate-filter-colorbalance-gbrap10le
+fate-filter-colorbalance-gbrap10le: CMD = framecrc -lavfi "$(call FATE_TSRC2,gbrap10),colorbalance=rs=.3:gs=-.2:bs=.1:rm=-.3:gm=.2:bm=.4:rh=.2:gh=-.3:bh=.1:pl=1,scale" -pix_fmt gbrap10le
+
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT COLORCHANNELMIXER) += $(addprefix fate-filter-colorchannelmixer-, gbrap gbrap10le rgb48le)
+fate-filter-colorchannelmixer-%: FMT = $(call FATE_TARGET_WORD,4)
+fate-filter-colorchannelmixer-%: CMD = framecrc -lavfi "$(call FATE_TSRC2,$(call FATE_NE,$(FMT))),colorchannelmixer=rr=.8:rg=.3:rb=-.1:gr=.2:gg=.7:gb=.1:br=-.2:bg=.3:bb=.9$(ALPHA),scale" -pix_fmt $(FMT)
+fate-filter-colorchannelmixer-gbrap: ALPHA = :ar=.1:ag=.1:ab=.1:aa=.9
+
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT COLORCORRECT) += $(addprefix fate-filter-colorcorrect-median-, yuv420p yuv444p10le)
+fate-filter-colorcorrect-median-%: FMT = $(call FATE_TARGET_WORD,5)
+fate-filter-colorcorrect-median-%: CMD = framecrc -lavfi "$(call FATE_TSRC2,$(call FATE_NE,$(FMT))),colorcorrect=analyze=median,scale" -pix_fmt $(FMT)
+
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT COLORIZE) += $(addprefix fate-filter-colorize-, yuv420p yuv420p9le)
+fate-filter-colorize-%: FMT = $(call FATE_TARGET_WORD,4)
+fate-filter-colorize-%: CMD = framecrc -lavfi "$(call FATE_TSRC2,$(call FATE_NE,$(FMT))),colorize=hue=200:saturation=.7:lightness=.4:mix=.6,scale" -pix_fmt $(FMT)
+
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT COLORMATRIX) += $(addprefix fate-filter-colormatrix-, yuv422p yuv444p uyvy422)
+fate-filter-colormatrix-%: CMD = framecrc -lavfi "$(call FATE_TSRC2,$(call FATE_TARGET_WORD,4)),colormatrix=$(OPTS)"
+fate-filter-colormatrix-yuv422p: OPTS = smpte170m:bt2020
+fate-filter-colormatrix-yuv444p fate-filter-colormatrix-uyvy422: OPTS = bt709:fcc
+
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT COLORSPACE) += $(addprefix fate-filter-colorspace-, iprimaries range yuv444p10le)
+fate-filter-colorspace-%: CMD = framecrc -lavfi "$(call FATE_TSRC2,yuv420p),colorspace=$(OPTS),scale" -pix_fmt $(or $(FMT),yuv420p)
+fate-filter-colorspace-iprimaries: OPTS = all=bt709:iall=bt709:iprimaries=film
+fate-filter-colorspace-range:      OPTS = range=pc:all=bt709:iall=bt709
+fate-filter-colorspace-yuv444p10le: OPTS = format=yuv444p10:all=bt709:iall=bt601-6-625
+fate-filter-colorspace-yuv444p10le: FMT = yuv444p10le
+
 FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FPS DECIMATE) += fate-filter-decimate
 fate-filter-decimate: CMD = framecrc -lavfi testsrc2=r=24:d=10,fps=60,decimate=5,decimate=4,decimate=3 -pix_fmt yuv420p
 
@@ -853,8 +887,15 @@ fate-filter-spp: CMD = framecrc -flags bitexact -export_side_data venc_params -i
 FATE_FILTER-$(call FILTERFRAMECRC, SPP TESTSRC2 FORMAT, SCALE_FILTER) += fate-filter-spp-10bit
 fate-filter-spp-10bit: CMD = framecrc -lavfi testsrc2=s=64x48:r=5:d=0.4,scale=flags=accurate_rnd+bitexact,format=yuv420p10,spp=quality=4:qp=5:idct=simple:dct=int,scale=flags=accurate_rnd+bitexact -pix_fmt yuv420p10le
 
-FATE_FILTER_VSYNTH1_MPEG4_QPRD-$(call FILTERDEMDEC, CODECVIEW, AVI, MPEG4) += codecview
+FATE_FILTER_VSYNTH1_MPEG4_QPRD-$(call FILTERDEMDEC, CODECVIEW, AVI, MPEG4, MPEG4VIDEO_PARSER) += codecview codecview-qp codecview-block codecview-mv_type
 fate-filter-codecview: CMD = framecrc -flags bitexact -idct simple -flags2 +export_mvs -i $(TARGET_PATH)/tests/data/fate/vsynth1-mpeg4-qprd.avi -frames:v 5 -flags +bitexact -vf codecview=mv=pf+bf+bb
+fate-filter-codecview-%: CMD = framecrc -flags bitexact -idct simple $(CODECVIEW_OPTS) -i $(TARGET_PATH)/tests/data/fate/vsynth1-mpeg4-qprd.avi -frames:v $(or $(CODECVIEW_FRAMES),5) -flags +bitexact -vf codecview=$(CODECVIEW_ARGS)
+fate-filter-codecview-qp fate-filter-codecview-block: CODECVIEW_OPTS = -export_side_data venc_params
+fate-filter-codecview-qp fate-filter-codecview-block: CODECVIEW_FRAMES = 1
+fate-filter-codecview-mv_type: CODECVIEW_OPTS = -flags2 +export_mvs
+fate-filter-codecview-qp:      CODECVIEW_ARGS = qp=1
+fate-filter-codecview-block:   CODECVIEW_ARGS = block=1
+fate-filter-codecview-mv_type: CODECVIEW_ARGS = mv_type=fp:frame_type=bf
 
 # The above tests use vsynth1-mpeg4-qprd.avi created by fate-vsynth1-mpeg4-qprd
 # as input. So only add them if all the requirements of fate-vsynth1-mpeg4-qprd

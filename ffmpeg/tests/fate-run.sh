@@ -196,6 +196,57 @@ ffmpeg(){
     run ffmpeg${PROGSUF}${EXECSUF} ${ffmpeg_args}
 }
 
+# Read the two UInt32 values after the generated header's 0x320D local tag
+# and array header (16 bytes, two elements of four bytes each).
+mxf_video_line_map(){
+    od -An -v -tu1 -N 65536 "$1" | awk '
+        BEGIN { header_size = split("50 13 0 16 0 0 0 2 0 0 0 4", header) }
+        {
+            for (i = 1; bytes < 8 && i <= NF; i++) {
+                if (matched < header_size) {
+                    matched = $i == header[matched + 1] ? matched + 1 : ($i == header[1])
+                } else {
+                    bytes++
+                    field = int((bytes - 1) / 4)
+                    line[field] = 256 * line[field] + $i
+                }
+            }
+        }
+        END {
+            if (bytes != 8)
+                exit 1
+            printf "video_line_map: (%d, %d)\n", line[0], line[1]
+        }
+    '
+}
+
+mxf_field_order(){
+    probe_entries=$1
+    shift
+    mxf_file="$outdir/$test.mxf"
+    probe_file="$outdir/$test.probe"
+    cleanfiles="$cleanfiles $mxf_file $probe_file"
+    ffmpeg -v error -y "$@" -f mxf "$(target_path "$mxf_file")" || return 1
+    mxf_video_line_map "$mxf_file" || return 1
+    run ffprobe${PROGSUF}${EXECSUF} -bitexact -v debug -show_entries "$probe_entries" \
+        -print_format default=nw=1 "$(target_path "$mxf_file")" > "$probe_file" 2>&1 ||
+        { cat "$probe_file" >&2; return 1; }
+    if [ -n "${mxf_expected_layout-}" ]; then
+        awk -v expected="$mxf_expected_layout" '
+            /] FrameLayout:/ { actual = $NF }
+            END {
+                if (actual == expected)
+                    exit 0
+                printf "Expected FrameLayout %s, got %s\n", expected, (actual == "" ? "missing" : actual)
+                exit 1
+            }
+        ' "$probe_file" || return 1
+    fi
+    awk '/] FieldDominance:/ { sub(/^.*] /, ""); print; exit }' "$probe_file"
+    sed -n -e '/^height=/p' -e '/^field_order=/p' -e '/^display_aspect_ratio=/p' \
+        -e '/^interlaced_frame=/p' -e '/^top_field_first=/p' "$probe_file"
+}
+
 ffprobe_demux(){
     filename=$1
     shift
@@ -355,12 +406,12 @@ dv_720p_sparse_audio(){
     sparse="${outdir}/${test}-sparse.dv"
     joined="${outdir}/${test}-joined.dv"
     remuxed="${outdir}/${test}-remuxed.dv"
-    graph='testsrc2=s=960x720:r=24,format=yuv422p[out0]'
+    graph='testsrc2=s=960x720:r=24,format=yuv422p'
     test "$keep" -ge 1 || cleanfiles="$cleanfiles $full $sparse $joined $remuxed"
     for i in 1 2 3 4; do
-        graph="$graph;sine=r=48000:f=$((997*i)),aformat=sample_fmts=s16:channel_layouts=stereo[out$i]"
+        graph="$graph;sine=r=48000:f=$((997*i)),aresample=ochl=stereo"
     done
-    ffmpeg -f lavfi -i "$graph" -map 0 -frames:v 2 -c:v dvvideo -threads:v 1 \
+    ffmpeg -filter_complex "$graph" -frames:v 2 -c:v dvvideo -threads:v 1 \
            -dct int -enc_time_base:v 1/50 -c:a pcm_s16le $FLAGS -f dv -y "$(target_path "$full")" || return
     ffmpeg -i "$(target_path "$full")" -map 0:v -map 0:a:0 -map 0:a:1 -c copy \
            $FLAGS -f dv -y "$(target_path "$sparse")" || return
