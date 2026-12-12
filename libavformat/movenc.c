@@ -50,6 +50,7 @@
 
 #include "libavcodec/internal.h"
 #include "libavcodec/opus/tab.h"
+#include "libavcodec/proresdata.h"
 #include "libavcodec/put_bits.h"
 #include "libavcodec/vc1_common.h"
 #include "libavcodec/raw.h"
@@ -84,7 +85,7 @@ static const AVOption options[] = {
     { "empty_hdlr_name", "write zero-length name string in hdlr atoms within mdia and minf atoms", offsetof(MOVMuxContext, empty_hdlr_name), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, AV_OPT_FLAG_ENCODING_PARAM},
     { "encryption_key", "The media encryption key (hex)", offsetof(MOVMuxContext, encryption_key), AV_OPT_TYPE_BINARY, .flags = AV_OPT_FLAG_ENCODING_PARAM },
     { "encryption_kid", "The media encryption key identifier (hex)", offsetof(MOVMuxContext, encryption_kid), AV_OPT_TYPE_BINARY, .flags = AV_OPT_FLAG_ENCODING_PARAM },
-    { "encryption_scheme",    "Configures the encryption scheme, allowed values are none, cenc-aes-ctr", offsetof(MOVMuxContext, encryption_scheme_str),   AV_OPT_TYPE_STRING, {.str = NULL}, .flags = AV_OPT_FLAG_ENCODING_PARAM },
+    { "encryption_scheme",    "Set the encryption scheme (none or cenc-aes-ctr, the latter unavailable in QuickTime MOV or with hybrid_fragmented)", offsetof(MOVMuxContext, encryption_scheme_str),   AV_OPT_TYPE_STRING, {.str = NULL}, .flags = AV_OPT_FLAG_ENCODING_PARAM },
     { "frag_duration", "Maximum fragment duration", offsetof(MOVMuxContext, max_fragment_duration), AV_OPT_TYPE_INT, {.i64 = 0}, 0, INT_MAX, AV_OPT_FLAG_ENCODING_PARAM},
     { "frag_interleave", "Interleave samples within fragments (max number of consecutive samples, lower is tighter interleaving, but with more overhead)", offsetof(MOVMuxContext, frag_interleave), AV_OPT_TYPE_INT, {.i64 = 0}, 0, INT_MAX, AV_OPT_FLAG_ENCODING_PARAM },
     { "frag_size", "Maximum fragment size", offsetof(MOVMuxContext, max_fragment_size), AV_OPT_TYPE_INT, {.i64 = 0}, 0, INT_MAX, AV_OPT_FLAG_ENCODING_PARAM},
@@ -2810,44 +2811,6 @@ static int mov_write_gama_tag(AVFormatContext *s, AVIOContext *pb, MOVTrack *tra
     return 0;
 }
 
-/* Write values that are not ISO/IEC 23091-2 code points as unspecified.
- * For nclc, also convert the code points QuickTime reserves or deprecates. */
-static enum AVColorPrimaries mov_colr_primaries(enum AVColorPrimaries pri, int nclc)
-{
-    if (nclc && pri == AVCOL_PRI_SMPTE240M)
-        return AVCOL_PRI_SMPTE170M;
-    if (pri >= AVCOL_PRI_EXT_BASE || pri == AVCOL_PRI_RESERVED0 ||
-        pri == AVCOL_PRI_RESERVED || !av_color_primaries_name(pri))
-        return AVCOL_PRI_UNSPECIFIED;
-    return pri;
-}
-
-static enum AVColorTransferCharacteristic mov_colr_trc(enum AVColorTransferCharacteristic trc,
-                                                       int nclc)
-{
-    if (nclc && (trc == AVCOL_TRC_SMPTE170M || trc == AVCOL_TRC_BT2020_10 ||
-                 trc == AVCOL_TRC_BT2020_12))
-        return AVCOL_TRC_BT709;
-    // nclc signals these as unspecified, with the gamma in a gama atom
-    if (nclc && (trc == AVCOL_TRC_GAMMA22 || trc == AVCOL_TRC_GAMMA28))
-        return AVCOL_TRC_UNSPECIFIED;
-    if (trc >= AVCOL_TRC_EXT_BASE || trc == AVCOL_TRC_RESERVED0 ||
-        trc == AVCOL_TRC_RESERVED || !av_color_transfer_name(trc))
-        return AVCOL_TRC_UNSPECIFIED;
-    return trc;
-}
-
-static enum AVColorSpace mov_colr_matrix(enum AVColorSpace matrix, int nclc)
-{
-    if (nclc && matrix == AVCOL_SPC_BT470BG)
-        return AVCOL_SPC_SMPTE170M;
-    // nclc reserves 0, so it cannot signal RGB
-    if ((nclc && matrix == AVCOL_SPC_RGB) ||
-        matrix == AVCOL_SPC_RESERVED || !av_color_space_name(matrix))
-        return AVCOL_SPC_UNSPECIFIED;
-    return matrix;
-}
-
 static const char *color_name(const char *name)
 {
     return name ? name : "reserved";
@@ -2902,9 +2865,14 @@ static int mov_write_colr_tag(AVFormatContext *s, AVIOContext *pb,
     if (track->mode == MODE_MOV || track->mode == MODE_MP4) {
         int nclc = track->mode == MODE_MOV;
 
-        primaries = mov_colr_primaries(track->par->color_primaries, nclc);
-        trc       = mov_colr_trc(track->par->color_trc, nclc);
-        matrix    = mov_colr_matrix(track->par->color_space, nclc);
+        if (nclc) {
+            ff_mov_csp_translate(&primaries, &trc, &matrix, 0);
+        } else {
+            primaries = ff_csp_color_code(primaries, 0);
+            trc       = ff_csp_color_code(trc, 0);
+            /* Matrix 0 signals RGB in nclx; nclc reserves it. */
+            matrix    = ff_csp_color_code(matrix, 1);
+        }
 
         if (!track->colr_warned) {
             const char *type = nclc ? "nclc" : "nclx";
@@ -3734,8 +3702,8 @@ static int mov_write_stbl_tag(AVFormatContext *s, AVIOContext *pb, MOVMuxContext
     mov_write_stsc_tag(pb, track);
     mov_write_stsz_tag(pb, track);
     mov_write_stco_tag(pb, track);
-    if (track->cenc.aes_ctr && !(mov->flags & FF_MOV_FLAG_FRAGMENT)) {
-        ff_mov_cenc_write_stbl_atoms(&track->cenc, pb, 0);
+    if (track->cenc.aes_ctr && (track->entry || !(mov->flags & FF_MOV_FLAG_FRAGMENT))) {
+        ff_mov_cenc_write_stbl_atoms(&track->cenc, pb, mov->moov_file_offset);
     }
     if (track->par->codec_id == AV_CODEC_ID_OPUS || track->par->codec_id == AV_CODEC_ID_AAC) {
         ret = mov_preroll_write_stbl_atoms(pb, track);
@@ -5889,13 +5857,17 @@ static int mov_write_initial_moov_tag(AVIOContext *pb, MOVMuxContext *mov,
     ret = avio_open_dyn_buf(&buf);
     if (ret < 0)
         return ret;
+    mov->moov_file_offset = avio_tell(pb);
     ret = mov_write_moov_tag(buf, mov, s);
+    mov->moov_file_offset = 0;
     if (ret >= 0) {
         size = mov_get_dyn_buf(buf, &data);
         if (size < 0)
             ret = size;
-        else
+        else {
             avio_write(pb, data, size);
+            ret = pb->error;
+        }
     }
     ffio_free_dyn_buf(&buf);
     return ret;
@@ -6322,15 +6294,15 @@ static int mov_write_tfdt_tag(AVIOContext *pb, MOVTrack *track)
 }
 
 static int mov_write_traf_tag(AVIOContext *pb, MOVMuxContext *mov,
-                              MOVTrack *track, int64_t moof_offset,
-                              int moof_size)
+                              MOVTrack *track, int64_t moof_pos,
+                              int64_t moof_file_offset, int moof_size)
 {
     int64_t pos = avio_tell(pb);
     int i, start = 0;
     avio_wb32(pb, 0); /* size placeholder */
     ffio_wfourcc(pb, "traf");
 
-    mov_write_tfhd_tag(pb, mov, track, moof_offset);
+    mov_write_tfhd_tag(pb, mov, track, moof_file_offset);
     if (mov->mode != MODE_ISM)
         mov_write_tfdt_tag(pb, track);
     for (i = 1; i < track->entry; i++) {
@@ -6358,13 +6330,14 @@ static int mov_write_traf_tag(AVIOContext *pb, MOVMuxContext *mov,
     }
 
     if (track->cenc.aes_ctr && (mov->flags & FF_MOV_FLAG_FRAGMENT))
-        ff_mov_cenc_write_stbl_atoms(&track->cenc, pb, moof_offset);
+        ff_mov_cenc_write_stbl_atoms(&track->cenc, pb, -moof_pos);
 
     return update_size(pb, pos);
 }
 
 static int mov_write_moof_tag_internal(AVIOContext *pb, MOVMuxContext *mov,
-                                       int tracks, int moof_size)
+                                       int tracks, int moof_size,
+                                       int64_t file_offset)
 {
     int64_t pos = avio_tell(pb);
     int i;
@@ -6382,7 +6355,7 @@ static int mov_write_moof_tag_internal(AVIOContext *pb, MOVMuxContext *mov,
             continue;
         if (track->cenc.aes_ctr && (mov->flags & FF_MOV_FLAG_FRAGMENT))
             mov_write_pssh_tag(pb, track->st);
-        mov_write_traf_tag(pb, mov, track, pos, moof_size);
+        mov_write_traf_tag(pb, mov, track, pos, file_offset + pos, moof_size);
     }
 
     return update_size(pb, pos);
@@ -6551,7 +6524,7 @@ static int mov_write_moof_tag(AVIOContext *pb, MOVMuxContext *mov, int tracks,
 
     if ((ret = ffio_open_null_buf(&avio_buf)) < 0)
         return ret;
-    mov_write_moof_tag_internal(avio_buf, mov, tracks, 0);
+    mov_write_moof_tag_internal(avio_buf, mov, tracks, 0, 0);
     moof_size = ffio_close_null_buf(avio_buf);
     if (moof_size < 0)
         return moof_size;
@@ -6574,7 +6547,26 @@ static int mov_write_moof_tag(AVIOContext *pb, MOVMuxContext *mov, int tracks,
         }
     }
 
-    return mov_write_moof_tag_internal(pb, mov, tracks, moof_size);
+    if (!(pb->seekable & AVIO_SEEKABLE_NORMAL) &&
+        (pb->direct || moof_size >= pb->buf_end - pb->buf_ptr)) {
+        uint8_t *data;
+        int size;
+
+        // Backpatch large fragment headers before sending them to a pipe.
+        // The staged header still needs the file offset for tfhd.
+        if ((ret = avio_open_dyn_buf(&avio_buf)) < 0)
+            return ret;
+        mov_write_moof_tag_internal(avio_buf, mov, tracks, moof_size, avio_tell(pb));
+        ret = size = mov_get_dyn_buf(avio_buf, &data);
+        if (ret >= 0)
+            avio_write(pb, data, size);
+        ffio_free_dyn_buf(&avio_buf);
+        if (ret < 0)
+            return ret;
+    } else {
+        mov_write_moof_tag_internal(pb, mov, tracks, moof_size, 0);
+    }
+    return pb->error;
 }
 
 static int mov_write_tfra_tag(AVIOContext *pb, MOVTrack *track)
@@ -6822,7 +6814,8 @@ static int mov_write_ftyp_tag(AVIOContext *pb, AVFormatContext *s)
         }
     }
 
-    if (mov->mode == MODE_MP4)
+    if (mov->mode == MODE_MP4 &&
+        !(mov->flags & FF_MOV_FLAG_FRAGMENT && mov->flags & FF_MOV_FLAG_DEFAULT_BASE_MOOF))
         ffio_wfourcc(pb, "mp41");
 
     if (mov->flags & FF_MOV_FLAG_DASH && mov->flags & FF_MOV_FLAG_GLOBAL_SIDX)
@@ -7225,6 +7218,32 @@ static void mov_shift_leading_pictures(MOVTrack *track)
     track->flags |= MOV_TRACK_CTTS;
 }
 
+static int mov_set_initial_moov_offsets(AVFormatContext *s, int64_t pos)
+{
+    MOVMuxContext *mov = s->priv_data;
+    int size, changed;
+
+    // The scratch moov starts at zero, but stbl saio offsets are absolute.
+    // Recount if replacing stco with co64 changes the moov size.
+    do {
+        mov->moov_file_offset = pos;
+        size = get_moov_size(s);
+        mov->moov_file_offset = 0;
+        if (size < 0)
+            return size;
+
+        changed = 0;
+        for (int i = 0; i < mov->nb_tracks; i++) {
+            MOVTrack *track = &mov->tracks[i];
+            int was_co64 = co64_required(track);
+            track->data_offset = pos + size + 8;
+            changed |= was_co64 != co64_required(track);
+        }
+    } while (changed);
+
+    return 0;
+}
+
 static int mov_flush_fragment_internal(AVFormatContext *s, int force)
 {
     MOVMuxContext *mov = s->priv_data;
@@ -7298,7 +7317,7 @@ static int mov_flush_fragment_internal(AVFormatContext *s, int force)
     if (!mov->moov_written) {
         int64_t pos = avio_tell(s->pb);
         uint8_t *buf;
-        int buf_size, moov_size;
+        int buf_size;
 
         for (i = 0; i < mov->nb_tracks; i++)
             if (!mov->tracks[i].entry && !is_cover_image(mov->tracks[i].st))
@@ -7314,13 +7333,9 @@ static int mov_flush_fragment_internal(AVFormatContext *s, int force)
                 mov_shift_leading_pictures(&mov->tracks[i]);
 
         /* An empty moov has no initial chunk offsets to calculate. */
-        if (!(mov->flags & FF_MOV_FLAG_EMPTY_MOOV)) {
-            moov_size = get_moov_size(s);
-            if (moov_size < 0)
-                return moov_size;
-            for (i = 0; i < mov->nb_tracks; i++)
-                mov->tracks[i].data_offset = pos + moov_size + 8;
-        }
+        if (!(mov->flags & FF_MOV_FLAG_EMPTY_MOOV) &&
+            (ret = mov_set_initial_moov_offsets(s, pos)) < 0)
+            return ret;
 
         avio_write_marker(s->pb, AV_NOPTS_VALUE, AVIO_DATA_MARKER_HEADER);
         if (mov->flags & FF_MOV_FLAG_DELAY_MOOV &&
@@ -9074,6 +9089,8 @@ static int mov_init_iamf_track(AVFormatContext *s)
 static int mov_init(AVFormatContext *s)
 {
     MOVMuxContext *mov = s->priv_data;
+    int use_cenc = mov->encryption_scheme_str &&
+                   !strcmp(mov->encryption_scheme_str, "cenc-aes-ctr");
     int has_iamf = 0;
     int i, ret;
 
@@ -9176,6 +9193,12 @@ static int mov_init(AVFormatContext *s)
     if (!mov->use_editlist && s->avoid_negative_ts == AVFMT_AVOID_NEG_TS_AUTO &&
         !(mov->flags & FF_MOV_FLAG_NEGATIVE_CTS_OFFSETS))
         s->avoid_negative_ts = AVFMT_AVOID_NEG_TS_MAKE_ZERO;
+
+    /* Fragment-relative auxiliary offsets require an explicit moof
+     * base. Preserve the existing PIFF addressing in ISMV. */
+    if (use_cenc && mov->flags & FF_MOV_FLAG_FRAGMENT &&
+        mov->flags & FF_MOV_FLAG_OMIT_TFHD_OFFSET && mov->mode != MODE_ISM)
+        mov->flags |= FF_MOV_FLAG_DEFAULT_BASE_MOOF;
 
     /* Clear the omit_tfhd_offset flag if default_base_moof is set;
      * if the latter is set that's enough and omit_tfhd_offset doesn't
@@ -9357,8 +9380,32 @@ static int mov_init(AVFormatContext *s)
     }
 
     if (mov->encryption_scheme_str != NULL && strcmp(mov->encryption_scheme_str, "none") != 0) {
-        if (strcmp(mov->encryption_scheme_str, "cenc-aes-ctr") == 0) {
+        if (use_cenc) {
+            if (mov->mode == MODE_MOV) {
+                av_log(s, AV_LOG_ERROR, "Common encryption is not supported in QuickTime MOV\n");
+                return AVERROR(EINVAL);
+            }
+            if (mov->flags & FF_MOV_FLAG_HYBRID_FRAGMENTED) {
+                av_log(s, AV_LOG_ERROR, "Common encryption is not supported with hybrid_fragmented\n");
+                return AVERROR(EINVAL);
+            }
             mov->encryption_scheme = MOV_ENC_CENC_AES_CTR;
+
+            if (mov->flags & FF_MOV_FLAG_FRAGMENT &&
+                mov->flags & FF_MOV_FLAG_DEFAULT_BASE_MOOF && mov->major_brand) {
+                static const char early_brands[][5] = {
+                    "isom", "avc1", "iso2", "iso3", "iso4", "mp41",
+                };
+                for (int i = 0; i < FF_ARRAY_ELEMS(early_brands); i++) {
+                    if (!strncmp(mov->major_brand, early_brands[i], 4)) {
+                        av_log(s, AV_LOG_WARNING,
+                               "Brand %.4s conflicts with default-base-is-moof. "
+                               "For MP4, omit -brand to select the default.\n",
+                               mov->major_brand);
+                        break;
+                    }
+                }
+            }
 
             if (mov->encryption_key_len != AES_CTR_KEY_SIZE) {
                 av_log(s, AV_LOG_ERROR, "Invalid encryption key len %d expected %d\n",
