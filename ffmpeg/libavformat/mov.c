@@ -1443,7 +1443,22 @@ static int mov_read_chan(MOVContext *c, AVIOContext *pb, MOVAtom atom)
     /* skip version and flags */
     avio_skip(pb, 4);
 
-    ff_mov_read_chan(c->fc, pb, st, atom.size - 4);
+    if (st->codecpar->codec_id == AV_CODEC_ID_ALAC) {
+        AVChannelLayout layout = { 0 };
+        int ret;
+
+        /* The sample-entry channel count may be a placeholder. */
+        ret = ff_mov_read_chan(c->fc, pb, &layout, atom.size - 4, UINT8_MAX);
+        if (ret >= 0 && layout.order != AV_CHANNEL_ORDER_UNSPEC) {
+            av_channel_layout_uninit(&st->codecpar->ch_layout);
+            st->codecpar->ch_layout = layout;
+        } else {
+            av_channel_layout_uninit(&layout);
+        }
+        return 0;
+    }
+
+    ff_mov_read_chan(c->fc, pb, &st->codecpar->ch_layout, atom.size - 4, 0);
 
     return 0;
 }
@@ -2096,7 +2111,6 @@ static int update_frag_index(MOVContext *c, int64_t offset)
         frag_stream_info[i].next_trun_dts = AV_NOPTS_VALUE;
         frag_stream_info[i].first_tfra_pts = AV_NOPTS_VALUE;
         frag_stream_info[i].index_base = -1;
-        frag_stream_info[i].index_entry = -1;
         frag_stream_info[i].encryption_index = NULL;
         frag_stream_info[i].stsd_id = -1;
     }
@@ -2128,8 +2142,8 @@ static void fix_frag_index_entries(MOVFragmentIndex *frag_index, int index,
         return;
     for (i = index; i < frag_index->nb_items; i++) {
         frag_stream_info = get_frag_stream_info(frag_index, i, id);
-        if (frag_stream_info && frag_stream_info->index_entry >= 0)
-            frag_stream_info->index_entry += entries;
+        if (frag_stream_info && frag_stream_info->index_base >= 0)
+            frag_stream_info->index_base += entries;
     }
 }
 
@@ -3139,9 +3153,10 @@ static int mov_codec_id(AVStream *st, uint32_t format)
     return id;
 }
 
-static void mov_parse_stsd_video(MOVContext *c, AVIOContext *pb,
-                                 AVStream *st, MOVStreamContext *sc)
+static int mov_parse_stsd_video(MOVContext *c, AVIOContext *pb,
+                                AVStream *st, MOVStreamContext *sc, int index)
 {
+    uint32_t palette[256] = { 0 };
     char codec_name[3 * 31 + 1] = { 0 };
     uint32_t id = 0;
 
@@ -3183,8 +3198,12 @@ static void mov_parse_stsd_video(MOVContext *c, AVIOContext *pb,
         st->codecpar->codec_id = AV_CODEC_ID_FLV1;
 
     if (ff_get_qtpalette(st->codecpar->codec_id, pb,
-                         &st->codecpar->bits_per_coded_sample, sc->palette))
-        sc->has_palette = 1;
+                         &st->codecpar->bits_per_coded_sample, palette) && sc->stsd_data) {
+        sc->stsd_data[index].palette = av_memdup(palette, AVPALETTE_SIZE);
+        if (!sc->stsd_data[index].palette)
+            return AVERROR(ENOMEM);
+    }
+    return 0;
 }
 
 static int mov_parse_stsd_audio(MOVContext *c, AVIOContext *pb,
@@ -3206,7 +3225,7 @@ static int mov_parse_stsd_audio(MOVContext *c, AVIOContext *pb,
 
     channel_count = avio_rb16(pb);
 
-    st->codecpar->ch_layout.order = AV_CHANNEL_ORDER_UNSPEC;
+    av_channel_layout_uninit(&st->codecpar->ch_layout);
     st->codecpar->ch_layout.nb_channels = channel_count;
     st->codecpar->bits_per_coded_sample = avio_rb16(pb); /* sample size */
     av_log(c->fc, AV_LOG_TRACE, "audio channels %d\n", channel_count);
@@ -3426,16 +3445,215 @@ static int mov_init_vorbis_parse(MOVStreamContext *sc)
         int header_len[3];
         MOVVorbisDescription *desc = &sc->vorbis[i];
 
-        if (avpriv_split_xiph_headers(sc->extradata[i], sc->extradata_size[i],
+        if (avpriv_split_xiph_headers(sc->stsd_data[i].extradata, sc->stsd_data[i].extradata_size,
                                       VORBIS_ID_HEADER_SIZE, header,
                                       header_len) < 0 ||
             header_len[0] < VORBIS_ID_HEADER_SIZE)
             continue;
-        desc->parse = av_vorbis_parse_init(sc->extradata[i],
-                                           sc->extradata_size[i]);
+        desc->parse = av_vorbis_parse_init(sc->stsd_data[i].extradata,
+                                           sc->stsd_data[i].extradata_size);
         desc->sample_rate = AV_RL32(header[0] + 12);
     }
     return 0;
+}
+
+static int mov_uncv_set_pix_fmt(AVFormatContext *fc, AVStream *st,
+                                MOVStreamContext *sc)
+{
+    const MOVUncc *uncc = sc->uncc;
+    const MOVCmpd *cmpd = sc->cmpd;
+    const MOVUnccComponent *comp;
+    MOVComponentType type;
+    uint32_t component_index;
+
+    if (!uncc) {
+        av_log(fc, AV_LOG_ERROR, "uncC box is missing\n");
+        return AVERROR_INVALIDDATA;
+    }
+
+    if (uncc->version == 1) {
+        switch (uncc->profile) {
+        case MKTAG('r','g','b','3'):
+            st->codecpar->format = AV_PIX_FMT_RGB24;
+            break;
+        case MKTAG('r','g','b','a'):
+            st->codecpar->format = AV_PIX_FMT_RGBA;
+            break;
+        default:
+            avpriv_request_sample(fc, "Unknown uncC profile %s",
+                av_fourcc2str(uncc->profile));
+            return AVERROR_PATCHWELCOME;
+        }
+    } else if (uncc->version == 0) {
+        if (!cmpd) {
+            av_log(fc, AV_LOG_ERROR, "cmpd box is missing\n");
+            return AVERROR_INVALIDDATA;
+        }
+
+        for (uint32_t i = 0; i < uncc->component_count; i++) {
+            comp = &uncc->components[i];
+
+            if (comp->component_index >= cmpd->component_count) {
+                av_log(fc, AV_LOG_ERROR, "Component index out of range\n");
+                return AVERROR_INVALIDDATA;
+            }
+
+            component_index = uncc->components[i].component_index;
+            type = cmpd->component_types[component_index];
+
+            if (type != MOV_CMPD_TYPE_MONOCHROME) {
+                avpriv_request_sample(fc, "cmpd: unsupported component type %u", type);
+                return AVERROR_PATCHWELCOME;
+            }
+
+            switch (comp->component_format) {
+            case 0:
+                /* unsigned_integer */
+                break;
+            case 1:
+                avpriv_request_sample(fc, "uncC: floating point component");
+                return AVERROR_PATCHWELCOME;
+            case 2:
+                avpriv_request_sample(fc,
+                    "uncC: complex floating point component");
+                return AVERROR_PATCHWELCOME;
+            case 3:
+                avpriv_request_sample(fc, "uncC: signed integer component");
+                return AVERROR_PATCHWELCOME;
+            default:
+                av_log(fc, AV_LOG_ERROR,
+                    "uncC: Unknown component format %"PRIu8"\n",
+                    comp->component_format);
+                return AVERROR_INVALIDDATA;
+            }
+
+            if (comp->component_align_size) {
+                /* If 0, the component value is coded on bit_depth bits exactly */
+                avpriv_request_sample(fc, "uncC: align_size %u",
+                    comp->component_align_size);
+                return AVERROR_PATCHWELCOME;
+            }
+        }
+
+        switch (uncc->sampling_type) {
+        case 0:
+            /* 444 (No subsampling) */
+            break;
+        case 1:
+            avpriv_request_sample(fc, "uncC: 422 sampling");
+            return AVERROR_PATCHWELCOME;
+        case 2:
+            avpriv_request_sample(fc, "uncC: 420 sampling");
+            return AVERROR_PATCHWELCOME;
+        case 3:
+            avpriv_request_sample(fc, "uncC: 411 sampling");
+            return AVERROR_PATCHWELCOME;
+        default:
+            av_log(fc, AV_LOG_ERROR, "uncC: Unknown sampling type %u\n",
+                uncc->sampling_type);
+            return AVERROR_INVALIDDATA;
+        }
+
+        switch (uncc->interleave_type) {
+        case 0:
+            /* Component Interleaving (planar) */
+            break;
+        case 1:
+            /* Pixel Interleaving (packed) */
+            break;
+        case 2:
+            /* Mixed Interleaving */
+            avpriv_request_sample(fc, "uncC: Mixed Interleaving");
+            return AVERROR_PATCHWELCOME;
+        case 3:
+            /* Row Interleaving */
+            avpriv_request_sample(fc, "uncC: Row Interleaving");
+            return AVERROR_PATCHWELCOME;
+        case 4:
+            /* Tile-component Interleaving */
+            avpriv_request_sample(fc, "uncC: Tile-component Interleaving");
+            return AVERROR_PATCHWELCOME;
+        case 5:
+            /* Multi-Y pixel Interleaving */
+            avpriv_request_sample(fc, "uncC: Multi-Y pixel Interleaving");
+            return AVERROR_PATCHWELCOME;
+        default:
+            av_log(fc, AV_LOG_ERROR, "uncC: Unknown interleave type %u\n",
+                uncc->interleave_type);
+            return AVERROR_INVALIDDATA;
+        }
+
+        if (uncc->block_size) {
+            /* If block_size is 0, then blocking is not used */
+            avpriv_request_sample(fc, "uncC: Block size handling");
+            return AVERROR_PATCHWELCOME;
+        }
+
+        if (uncc->block_flags) {
+            avpriv_request_sample(fc, "uncC: block flags");
+            return AVERROR_PATCHWELCOME;
+        }
+
+        if (uncc->pixel_size) {
+            /* If 0, then no additional padding is present after each pixel */
+            avpriv_request_sample(fc, "uncC: Pixel size handling");
+            return AVERROR_PATCHWELCOME;
+        }
+        if (uncc->row_align_size) {
+            /* Indicates the padding between rows */
+            avpriv_request_sample(fc, "uncC: Row alignment handling");
+            return AVERROR_PATCHWELCOME;
+        }
+        if (uncc->tile_align_size) {
+            /* Indicates the padding between tiles */
+            avpriv_request_sample(fc, "uncC: Tile alignment handling");
+            return AVERROR_PATCHWELCOME;
+        }
+        if (uncc->num_tile_cols_minus_one || uncc->num_tile_rows_minus_one) {
+            avpriv_request_sample(fc, "uncC: tiling");
+            return AVERROR_PATCHWELCOME;
+        }
+
+        switch (uncc->component_count) {
+        case 1:
+            comp = &uncc->components[0];
+            if (comp->component_bit_depth == 8) {
+                st->codecpar->format = AV_PIX_FMT_GRAY8;
+            } else {
+                avpriv_request_sample(fc,
+                    "uncC: Unsupported monochrome format");
+                return AVERROR_PATCHWELCOME;
+            }
+            break;
+        case 0:
+            av_log(fc, AV_LOG_ERROR, "uncC: component count is 0\n");
+            return AVERROR_INVALIDDATA;
+        default:
+            avpriv_request_sample(fc,
+                "uncC: component count: %"PRIu32, uncc->component_count);
+            return AVERROR_PATCHWELCOME;
+        }
+    } else {
+        av_log(fc, AV_LOG_ERROR, "uncC version: %"PRIu8"\n", uncc->version);
+        return AVERROR_INVALIDDATA;
+    }
+
+    return 0;
+}
+
+static void mov_finalize_stsd_alac(AVStream *st)
+{
+    AVCodecParameters *par = st->codecpar;
+
+    if (par->extradata_size >= 36) {
+        int channels = par->extradata[21];
+
+        if (channels && par->ch_layout.nb_channels != channels) {
+            av_channel_layout_uninit(&par->ch_layout);
+            par->ch_layout.nb_channels = channels;
+        }
+        par->sample_rate = AV_RB32(par->extradata + 32);
+    }
 }
 
 static int mov_finalize_stsd_codec(MOVContext *c, AVIOContext *pb,
@@ -3509,15 +3727,7 @@ static int mov_finalize_stsd_codec(MOVContext *c, AVIOContext *pb,
         st->codecpar->block_align = sc->bytes_per_frame;
         break;
     case AV_CODEC_ID_ALAC:
-        if (st->codecpar->extradata_size == 36) {
-            int channel_count = AV_RB8(st->codecpar->extradata + 21);
-            if (st->codecpar->ch_layout.nb_channels != channel_count) {
-                av_channel_layout_uninit(&st->codecpar->ch_layout);
-                st->codecpar->ch_layout.order = AV_CHANNEL_ORDER_UNSPEC;
-                st->codecpar->ch_layout.nb_channels = channel_count;
-            }
-            st->codecpar->sample_rate = AV_RB32(st->codecpar->extradata + 32);
-        }
+        mov_finalize_stsd_alac(st);
         break;
     case AV_CODEC_ID_AC3:
     case AV_CODEC_ID_EAC3:
@@ -3539,6 +3749,11 @@ static int mov_finalize_stsd_codec(MOVContext *c, AVIOContext *pb,
         break;
     case AV_CODEC_ID_VORBIS:
         return mov_init_vorbis_parse(sc);
+    case AV_CODEC_ID_RAWVIDEO:
+        if (st->codecpar->codec_tag == MKTAG('u','n','c','v')) {
+            return mov_uncv_set_pix_fmt(c->fc, st, sc);
+        }
+        break;
     default:
         break;
     }
@@ -3592,6 +3807,10 @@ static int mov_finalize_stsd_entry(MOVContext *c, AVStream *st)
              st->codecpar->codec_tag == MKTAG('d', 'v', 'h', '3')))
             st->codecpar->field_order = AV_FIELD_PROGRESSIVE;
         break;
+    case AV_CODEC_ID_ALAC:
+        /* RTP also calls the shared entry parser without the track finalizer. */
+        mov_finalize_stsd_alac(st);
+        break;
     default:
         break;
     }
@@ -3605,6 +3824,8 @@ int ff_mov_read_stsd_entries(MOVContext *c, AVIOContext *pb, int entries)
     MOVStreamContext *sc;
     int pseudo_stream_id;
     int gama_trc = -1;
+    uint64_t alac_mask = 0;
+    int alac_layout_mismatch = 0;
 
     av_assert0 (c->fc->nb_streams >= 1);
     st = c->fc->streams[c->fc->nb_streams-1];
@@ -3651,7 +3872,9 @@ int ff_mov_read_stsd_entries(MOVContext *c, AVIOContext *pb, int entries)
 
         st->codecpar->codec_id = id;
         if (st->codecpar->codec_type==AVMEDIA_TYPE_VIDEO) {
-            mov_parse_stsd_video(c, pb, st, sc);
+            ret = mov_parse_stsd_video(c, pb, st, sc, pseudo_stream_id);
+            if (ret < 0)
+                return ret;
         } else if (st->codecpar->codec_type==AVMEDIA_TYPE_AUDIO) {
             ret = mov_parse_stsd_audio(c, pb, st, sc);
             if (ret < 0)
@@ -3693,16 +3916,32 @@ int ff_mov_read_stsd_entries(MOVContext *c, AVIOContext *pb, int entries)
         if (ret < 0)
             return ret;
 
-        if (sc->extradata && st->codecpar->extradata) {
-            int extra_size = st->codecpar->extradata_size;
+        /* Retain speakers only when the ALAC descriptions agree. */
+        if (entries > 1 && st->codecpar->codec_id == AV_CODEC_ID_ALAC) {
+            uint64_t mask = av_channel_layout_subset(&st->codecpar->ch_layout, UINT64_MAX);
 
-            /* Move the current stream extradata to the stream context one. */
-            sc->extradata_size[pseudo_stream_id] = extra_size;
-            sc->extradata[pseudo_stream_id] = st->codecpar->extradata;
+            if (!pseudo_stream_id)
+                alac_mask = mask;
+            else if (mask != alac_mask)
+                alac_layout_mismatch = 1;
+        }
+
+        if (sc->stsd_data && st->codecpar->extradata) {
+            MOVSampleDescription *desc = &sc->stsd_data[pseudo_stream_id];
+
+            desc->extradata_size = st->codecpar->extradata_size;
+            desc->extradata = st->codecpar->extradata;
             st->codecpar->extradata      = NULL;
             st->codecpar->extradata_size = 0;
         }
         sc->stsd_count++;
+    }
+
+    if (st->codecpar->codec_id == AV_CODEC_ID_ALAC && alac_layout_mismatch) {
+        int channels = st->codecpar->ch_layout.nb_channels;
+
+        av_channel_layout_uninit(&st->codecpar->ch_layout);
+        st->codecpar->ch_layout.nb_channels = channels;
     }
 
     // Only when every sample description has the same gamma,
@@ -3719,9 +3958,22 @@ int ff_mov_read_stsd_entries(MOVContext *c, AVIOContext *pb, int entries)
     return 0;
 }
 
+static void mov_free_stsd(MOVStreamContext *sc, int count)
+{
+    if (!sc->stsd_data)
+        return;
+    for (int i = 0; i < count; i++) {
+        av_free(sc->stsd_data[i].palette);
+        av_free(sc->stsd_data[i].extradata);
+    }
+    av_freep(&sc->stsd_data);
+}
+
 static int mov_read_stsd(MOVContext *c, AVIOContext *pb, MOVAtom atom)
 {
     AVStream *st;
+    AVCodecParameters *par;
+    const MOVSampleDescription *desc;
     MOVStreamContext *sc;
     int ret, entries;
 
@@ -3730,7 +3982,7 @@ static int mov_read_stsd(MOVContext *c, AVIOContext *pb, MOVAtom atom)
         return 0;
     sc = st->priv_data;
 
-    if (sc->extradata) {
+    if (sc->stsd_data) {
         av_log(c->fc, AV_LOG_ERROR,
                "Duplicate stsd found in this track.\n");
         return AVERROR_INVALIDDATA;
@@ -3746,43 +3998,31 @@ static int mov_read_stsd(MOVContext *c, AVIOContext *pb, MOVAtom atom)
         return AVERROR_INVALIDDATA;
     }
 
-    /* Prepare space for hosting multiple extradata. */
-    sc->extradata = av_calloc(entries, sizeof(*sc->extradata));
-    if (!sc->extradata)
+    sc->stsd_data = av_calloc(entries, sizeof(*sc->stsd_data));
+    if (!sc->stsd_data)
         return AVERROR(ENOMEM);
 
-    sc->extradata_size = av_calloc(entries, sizeof(*sc->extradata_size));
-    if (!sc->extradata_size) {
-        ret = AVERROR(ENOMEM);
-        goto fail;
+    ret = ff_mov_read_stsd_entries(c, pb, entries);
+    if (ret < 0) {
+        mov_free_stsd(sc, entries);
+        sc->stsd_count = 0;
+        return ret;
     }
 
-    ret = ff_mov_read_stsd_entries(c, pb, entries);
-    if (ret < 0)
-        goto fail;
-
-    /* Restore back the primary extradata. */
-    av_freep(&st->codecpar->extradata);
-    st->codecpar->extradata_size = sc->extradata_size[0];
-    if (sc->extradata_size[0]) {
-        st->codecpar->extradata = av_mallocz(sc->extradata_size[0] + AV_INPUT_BUFFER_PADDING_SIZE);
-        if (!st->codecpar->extradata)
-            return AVERROR(ENOMEM);
-        memcpy(st->codecpar->extradata, sc->extradata[0], sc->extradata_size[0]);
+    /* Use the first description as the stream's initial extradata. */
+    par = st->codecpar;
+    desc = &sc->stsd_data[0];
+    if (desc->extradata_size) {
+        ret = ff_alloc_extradata(par, desc->extradata_size);
+        if (ret < 0)
+            return ret;
+        memcpy(par->extradata, desc->extradata, desc->extradata_size);
+    } else {
+        av_freep(&par->extradata);
+        par->extradata_size = 0;
     }
 
     return mov_finalize_stsd_codec(c, pb, st, sc);
-fail:
-    if (sc->extradata) {
-        int j;
-        for (j = 0; j < sc->stsd_count; j++)
-            av_freep(&sc->extradata[j]);
-    }
-
-    sc->stsd_count = 0;
-    av_freep(&sc->extradata);
-    av_freep(&sc->extradata_size);
-    return ret;
 }
 
 static int mov_read_stsc(MOVContext *c, AVIOContext *pb, MOVAtom atom)
@@ -3868,22 +4108,6 @@ static int mov_read_stsc(MOVContext *c, AVIOContext *pb, MOVAtom atom)
 static inline int mov_stsc_index_valid(unsigned int index, unsigned int count)
 {
     return index < count - 1;
-}
-
-/* Compute the samples value for the stsc entry at the given index. */
-static inline int64_t mov_get_stsc_samples(MOVStreamContext *sc, unsigned int index)
-{
-    int chunk_count;
-
-    if (mov_stsc_index_valid(index, sc->stsc_count))
-        chunk_count = sc->stsc_data[index + 1].first - sc->stsc_data[index].first;
-    else {
-        // Validation for stsc / stco  happens earlier in mov_read_stsc + mov_read_trak.
-        av_assert0(sc->stsc_data[index].first <= sc->chunk_count);
-        chunk_count = sc->chunk_count - (sc->stsc_data[index].first - 1);
-    }
-
-    return sc->stsc_data[index].count * (int64_t)chunk_count;
 }
 
 static int mov_read_stps(MOVContext *c, AVIOContext *pb, MOVAtom atom)
@@ -5266,6 +5490,9 @@ static void mov_build_index(MOVContext *mov, AVStream *st)
     uint64_t stream_size = 0;
 
     int ret = build_open_gop_key_points(st);
+
+    for (i = 0; i < sc->stsc_count; i++)
+        sc->stsc_data[i].index = INT_MAX;
     if (ret < 0)
         return;
 
@@ -5356,6 +5583,8 @@ static void mov_build_index(MOVContext *mov, AVStream *st)
             while (mov_stsc_index_valid(stsc_index, sc->stsc_count) &&
                 i + 1 == sc->stsc_data[stsc_index + 1].first)
                 stsc_index++;
+            if (sc->stsc_data[stsc_index].index == INT_MAX)
+                sc->stsc_data[stsc_index].index = sti->nb_index_entries;
 
             if (next_offset > current_offset && sc->sample_size>0 && sc->sample_size < sc->stsz_sample_size &&
                 sc->stsc_data[stsc_index].count * (int64_t)sc->stsz_sample_size > next_offset - current_offset) {
@@ -5494,6 +5723,8 @@ static void mov_build_index(MOVContext *mov, AVStream *st)
             if (mov_stsc_index_valid(stsc_index, sc->stsc_count) &&
                 i + 1 == sc->stsc_data[stsc_index + 1].first)
                 stsc_index++;
+            if (sc->stsc_data[stsc_index].index == INT_MAX)
+                sc->stsc_data[stsc_index].index = sti->nb_index_entries;
             chunk_samples = sc->stsc_data[stsc_index].count;
 
             while (chunk_samples > 0) {
@@ -6118,6 +6349,7 @@ static int mov_read_trak(MOVContext *c, AVIOContext *pb, MOVAtom atom)
     }
 
     mov_build_index(c, st);
+    sc->stbl_index_entries = ffstream(st)->nb_index_entries;
     /*
      * Fragment samples are appended later by mov_read_trun() and are not
      * covered by this non-fragmented track update.
@@ -6759,9 +6991,9 @@ static int mov_read_trun(MOVContext *c, AVIOContext *pb, MOVAtom atom)
     index_entry_pos = sti->nb_index_entries;
     for (i = c->frag_index.current + 1; i < c->frag_index.nb_items; i++) {
         frag_stream_info = get_frag_stream_info(&c->frag_index, i, frag->track_id);
-        if (frag_stream_info && frag_stream_info->index_entry >= 0) {
+        if (frag_stream_info && frag_stream_info->index_base >= 0) {
             next_frag_index = i;
-            index_entry_pos = frag_stream_info->index_entry;
+            index_entry_pos = frag_stream_info->index_base;
             break;
         }
     }
@@ -6867,6 +7099,16 @@ static int mov_read_trun(MOVContext *c, AVIOContext *pb, MOVAtom atom)
     if (entries == 0)
         return 0;
 
+    int add_stsc_run = sc->stsd_count > 1 && sc->pseudo_stream_id < 0;
+    unsigned int stsc_count = sc->stsc_count + sc->stsc_fragment_count;
+    if (add_stsc_run) {
+        MOVStsc *stsc = av_fast_realloc(sc->stsc_data, &sc->stsc_allocated_size,
+                                        (stsc_count + 1) * sizeof(*stsc));
+        if (!stsc)
+            return AVERROR(ENOMEM);
+        sc->stsc_data = stsc;
+    }
+
     requested_size = (sti->nb_index_entries + entries) * sizeof(AVIndexEntry);
     new_entries = av_fast_realloc(sti->index_entries,
                                   &sti->index_entries_allocated_size,
@@ -6881,6 +7123,15 @@ static int mov_read_trun(MOVContext *c, AVIOContext *pb, MOVAtom atom)
     if (!tts_data)
         return AVERROR(ENOMEM);
     sc->tts_data = tts_data;
+
+    if (sc->cenc.default_encrypted_sample) {
+        MOVFragmentStreamInfo **sample_frags =
+            av_fast_realloc(sc->cenc.sample_frags, &sc->cenc.sample_frags_allocated_size,
+                            (sti->nb_index_entries + entries) * sizeof(*sample_frags));
+        if (!sample_frags)
+            return AVERROR(ENOMEM);
+        sc->cenc.sample_frags = sample_frags;
+    }
 
     // In case there were samples without time to sample entries, ensure they get
     // zero valued entries. This ensures clips which mix boxes with and
@@ -6898,6 +7149,11 @@ static int mov_read_trun(MOVContext *c, AVIOContext *pb, MOVAtom atom)
         memmove(sc->tts_data + index_entry_pos + entries,
                 sc->tts_data + index_entry_pos,
                 sizeof(*sc->tts_data) * (sti->nb_index_entries - index_entry_pos));
+        if (sc->cenc.sample_frags)
+            memmove(sc->cenc.sample_frags + index_entry_pos + entries,
+                    sc->cenc.sample_frags + index_entry_pos,
+                    sizeof(*sc->cenc.sample_frags) *
+                    (sti->nb_index_entries - index_entry_pos));
         if (index_entry_pos <= sc->current_sample) {
             sc->current_sample += entries;
         }
@@ -6911,12 +7167,8 @@ static int mov_read_trun(MOVContext *c, AVIOContext *pb, MOVAtom atom)
     if (flags & MOV_TRUN_SAMPLE_CTS)
         sc->ctts_count = sti->nb_index_entries;
 
-    // Record the index_entry position in frag_index of this fragment
-    if (frag_stream_info) {
-        frag_stream_info->index_entry = index_entry_pos;
-        if (frag_stream_info->index_base < 0)
-            frag_stream_info->index_base = index_entry_pos;
-    }
+    if (frag_stream_info && frag_stream_info->index_base < 0)
+        frag_stream_info->index_base = index_entry_pos;
 
     if (index_entry_pos > 0)
         prev_dts = sti->index_entries[index_entry_pos-1].timestamp;
@@ -6981,6 +7233,8 @@ static int mov_read_trun(MOVContext *c, AVIOContext *pb, MOVAtom atom)
         sc->tts_data[index_entry_pos].count = 1;
         sc->tts_data[index_entry_pos].offset = ctts_duration;
         sc->tts_data[index_entry_pos].duration = sample_duration;
+        if (sc->cenc.sample_frags)
+            sc->cenc.sample_frags[index_entry_pos] = frag_stream_info;
         index_entry_pos++;
 
         av_log(c->fc, AV_LOG_TRACE, "AVIndex stream %d, sample %d, offset %"PRIx64", dts %"PRId64", "
@@ -7014,6 +7268,11 @@ static int mov_read_trun(MOVContext *c, AVIOContext *pb, MOVAtom atom)
                 sc->tts_data + index_entry_pos + gap,
                 sizeof(*sc->tts_data) *
                 (sc->tts_count - (index_entry_pos + gap)));
+        if (sc->cenc.sample_frags)
+            memmove(sc->cenc.sample_frags + index_entry_pos,
+                    sc->cenc.sample_frags + index_entry_pos + gap,
+                    sizeof(*sc->cenc.sample_frags) *
+                    (sti->nb_index_entries - (index_entry_pos + gap)));
 
         sti->nb_index_entries -= gap;
         sc->tts_count -= gap;
@@ -7023,6 +7282,19 @@ static int mov_read_trun(MOVContext *c, AVIOContext *pb, MOVAtom atom)
         if (index_entry_pos < sc->tts_index)
             sc->tts_index -= gap;
         entries = i;
+    }
+
+    if (add_stsc_run && entries) {
+        int first = index_entry_pos - entries;
+        MOVStsc *stsc = sc->stsc_data;
+
+        /* Only fragment runs use positions in the edited packet index. */
+        for (i = stsc_count; i > sc->stsc_count && stsc[i - 1].index >= first; i--) {
+            stsc[i] = stsc[i - 1];
+            stsc[i].index += entries;
+        }
+        stsc[i] = (MOVStsc){ .index = first, .id = frag->stsd_id };
+        sc->stsc_fragment_count++;
     }
 
     // The end of this new fragment may overlap in time with the start
@@ -9043,12 +9315,7 @@ static int mov_read_tenc(MOVContext *c, AVIOContext *pb, MOVAtom atom)
     }
 
     is_protected = avio_r8(pb);
-    if (is_protected && !sc->cenc.encryption_index) {
-        // The whole stream should be by-default encrypted.
-        sc->cenc.encryption_index = av_mallocz(sizeof(MOVEncryptionIndex));
-        if (!sc->cenc.encryption_index)
-            return AVERROR(ENOMEM);
-    }
+    sc->cenc.default_is_protected = is_protected;
     iv_size = avio_r8(pb);
     if (iv_size != 0 && iv_size != 8 && iv_size != 16) {
         av_log(c->fc, AV_LOG_ERROR, "invalid per-sample IV size value\n");
@@ -9437,99 +9704,71 @@ static int cenc_decrypt(MOVContext *c, MOVStreamContext *sc, AVEncryptionInfo *s
     }
 }
 
-static MOVFragmentStreamInfo *get_frag_stream_info_from_pkt(MOVFragmentIndex *frag_index, AVPacket *pkt, int id)
+static int cenc_filter(MOVContext *mov, MOVStreamContext *sc, AVPacket *pkt,
+                       int64_t current_index)
 {
-    int current = frag_index->current;
+    int sample_index = sc->current_sample - 1;
+    MOVEncryptionIndex *encryption_index = NULL;
+    AVEncryptionInfo *encrypted_sample = NULL;
+    int64_t encrypted_index = current_index;
+    uint8_t *side_data;
+    size_t size;
+    int ret;
 
-    if (!frag_index->nb_items)
-        return NULL;
+    if (!sc->cenc.default_encrypted_sample)
+        return 0;
 
-    // Check frag_index->current is the right one for pkt. It can out of sync.
-    if (current >= 0 && current < frag_index->nb_items) {
-        if (frag_index->item[current].moof_offset < pkt->pos &&
-            (current + 1 == frag_index->nb_items ||
-             frag_index->item[current + 1].moof_offset > pkt->pos))
-            return get_frag_stream_info(frag_index, current, id);
-    }
-
-
-    for (int i = 0; i < frag_index->nb_items; i++) {
-        if (frag_index->item[i].moof_offset > pkt->pos)
-            break;
-        current = i;
-    }
-    frag_index->current = current;
-    return get_frag_stream_info(frag_index, current, id);
-}
-
-static int cenc_filter(MOVContext *mov, AVStream* st, MOVStreamContext *sc, AVPacket *pkt, int current_index)
-{
-    MOVFragmentStreamInfo *frag_stream_info;
-    MOVEncryptionIndex *encryption_index;
-    AVEncryptionInfo *encrypted_sample;
-    int encrypted_index, ret;
-
-    frag_stream_info = get_frag_stream_info_from_pkt(&mov->frag_index, pkt, sc->id);
-    encrypted_index = current_index;
-    encryption_index = NULL;
-    if (frag_stream_info) {
-        // Note this only supports encryption info in the first sample descriptor.
-        if (frag_stream_info->stsd_id == 1) {
-            if (frag_stream_info->encryption_index) {
-                encrypted_index = current_index - frag_stream_info->index_base;
-                encryption_index = frag_stream_info->encryption_index;
-            } else {
-                encryption_index = sc->cenc.encryption_index;
-            }
-        }
-    } else {
+    if (sample_index < sc->stbl_index_entries) {
         encryption_index = sc->cenc.encryption_index;
+    } else {
+        MOVFragmentStreamInfo *info = sc->cenc.sample_frags ?
+                                      sc->cenc.sample_frags[sample_index] : NULL;
+        if (info) {
+            // Note this only supports encryption info in the first sample descriptor.
+            if (info->stsd_id != 1)
+                return 0;
+            encrypted_index = sample_index - info->index_base;
+            encryption_index = info->encryption_index;
+        }
     }
 
-    if (encryption_index) {
-        if (encryption_index->auxiliary_info_sample_count &&
-            !encryption_index->nb_encrypted_samples) {
-            av_log(mov->fc, AV_LOG_ERROR, "saiz atom found without saio\n");
-            return AVERROR_INVALIDDATA;
-        }
-        if (encryption_index->auxiliary_offsets_count &&
-            !encryption_index->nb_encrypted_samples) {
-            av_log(mov->fc, AV_LOG_ERROR, "saio atom found without saiz\n");
-            return AVERROR_INVALIDDATA;
-        }
-
-        encrypted_sample = NULL;
-        if (!encryption_index->nb_encrypted_samples) {
-            // Full-sample encryption with default settings.
-            encrypted_sample = sc->cenc.default_encrypted_sample;
-        } else if (encrypted_index >= 0 && encrypted_index < encryption_index->nb_encrypted_samples) {
-            // Per-sample setting override.
-            encrypted_sample = encryption_index->encrypted_samples[encrypted_index];
-            if (!encrypted_sample) {
-                encrypted_sample = sc->cenc.default_encrypted_sample;
-            }
-        }
-
-        if (!encrypted_sample) {
+    if (encryption_index && encryption_index->nb_encrypted_samples) {
+        if (encrypted_index < 0 || encrypted_index >= encryption_index->nb_encrypted_samples) {
             av_log(mov->fc, AV_LOG_ERROR, "Incorrect number of samples in encryption info\n");
             return AVERROR_INVALIDDATA;
         }
-
-        if (mov->decryption_keys || mov->decryption_default_key) {
-            return cenc_decrypt(mov, sc, encrypted_sample, pkt->data, pkt->size);
-        } else {
-            size_t size;
-            uint8_t *side_data = av_encryption_info_add_side_data(encrypted_sample, &size);
-            if (!side_data)
-                return AVERROR(ENOMEM);
-            ret = av_packet_add_side_data(pkt, AV_PKT_DATA_ENCRYPTION_INFO, side_data, size);
-            if (ret < 0)
-                av_free(side_data);
-            return ret;
+        encrypted_sample = encryption_index->encrypted_samples[encrypted_index];
+    } else if (encryption_index) {
+        if (encryption_index->auxiliary_info_sample_count) {
+            av_log(mov->fc, AV_LOG_ERROR, "saiz atom found without saio\n");
+            return AVERROR_INVALIDDATA;
+        }
+        if (encryption_index->auxiliary_offsets_count) {
+            av_log(mov->fc, AV_LOG_ERROR, "saio atom found without saiz\n");
+            return AVERROR_INVALIDDATA;
         }
     }
 
-    return 0;
+    if (!encrypted_sample) {
+        if (!sc->cenc.default_is_protected)
+            return 0;
+        if (sc->cenc.per_sample_iv_size) {
+            av_log(mov->fc, AV_LOG_ERROR, "Missing per-sample encryption IV\n");
+            return AVERROR_INVALIDDATA;
+        }
+        encrypted_sample = sc->cenc.default_encrypted_sample;
+    }
+
+    if (mov->decryption_keys || mov->decryption_default_key)
+        return cenc_decrypt(mov, sc, encrypted_sample, pkt->data, pkt->size);
+
+    side_data = av_encryption_info_add_side_data(encrypted_sample, &size);
+    if (!side_data)
+        return AVERROR(ENOMEM);
+    ret = av_packet_add_side_data(pkt, AV_PKT_DATA_ENCRYPTION_INFO, side_data, size);
+    if (ret < 0)
+        av_free(side_data);
+    return ret;
 }
 
 /**
@@ -10971,38 +11210,143 @@ static int mov_read_mhac(MOVContext *c, AVIOContext *pb, MOVAtom atom)
 static int mov_read_uncc(MOVContext *c, AVIOContext *pb, MOVAtom atom)
 {
     AVStream *st;
-    int version;
-    uint32_t profile;
+    MOVStreamContext *sc;
+    MOVUncc *uncc;
+    MOVUnccComponent *comp;
+    int64_t expected_size;
 
     if (c->fc->nb_streams < 1)
         return 0;
     st = c->fc->streams[c->fc->nb_streams - 1];
+    sc = st->priv_data;
+
+    if (sc->uncc) {
+        av_log(c->fc, AV_LOG_ERROR, "uncC: duplicate atom\n");
+        return AVERROR_INVALIDDATA;
+    }
 
     if (atom.size < 8)
         return AVERROR_INVALIDDATA;
 
-    version = avio_r8(pb);
-    avio_rb24(pb); /* flags */
-    profile = avio_rl32(pb);
+    sc->uncc = av_mallocz(sizeof(*sc->uncc));
+    if (!sc->uncc)
+        return AVERROR(ENOMEM);
 
-    if (version == 1) {
-        switch (profile) {
-            case MKTAG('r','g','b','3'):
-                st->codecpar->format = AV_PIX_FMT_RGB24;
-                break;
-            case MKTAG('r','g','b','a'):
-                st->codecpar->format = AV_PIX_FMT_RGBA;
-                break;
-            default:
-                avpriv_request_sample(c->fc, "Unknown uncC profile %s", av_fourcc2str(profile));
-                return AVERROR_INVALIDDATA;
+    uncc = sc->uncc;
+    uncc->version = avio_r8(pb);
+    avio_rb24(pb); /* flags */
+    uncc->profile = avio_rl32(pb);
+
+    if (uncc->version == 1) {
+        if (atom.size > 8) {
+            av_log(c->fc, AV_LOG_ERROR, "uncC: version 1 contains extra data\n");
+            return AVERROR_INVALIDDATA;
         }
-    } else if (version == 0) {
-        avpriv_request_sample(c->fc, "uncC version 0 not yet implemented");
-        return AVERROR_PATCHWELCOME;
+    } else if (uncc->version == 0) {
+        if (atom.size < 12)
+            return AVERROR_INVALIDDATA;
+
+        uncc->component_count = avio_rb32(pb);
+
+        if (uncc->component_count == 0) {
+            av_log(c->fc, AV_LOG_ERROR, "uncC: component_count is zero\n");
+            return AVERROR_INVALIDDATA;
+        }
+
+        expected_size = 36 + (int64_t)uncc->component_count * 5;
+        if (atom.size != expected_size) {
+            av_log(c->fc, AV_LOG_ERROR,
+                  "uncC: expected size: %"PRId64", actual size: %"PRId64"\n",
+                  expected_size, atom.size);
+            return AVERROR_INVALIDDATA;
+        }
+
+        uncc->components = av_calloc(uncc->component_count, sizeof(*uncc->components));
+        if (!uncc->components)
+            return AVERROR(ENOMEM);
+
+        for (uint32_t i = 0; i < uncc->component_count; i++) {
+            comp = &uncc->components[i];
+            comp->component_index = avio_rb16(pb);
+            comp->component_bit_depth = avio_r8(pb) + 1;
+            comp->component_format = avio_r8(pb);
+            comp->component_align_size = avio_r8(pb);
+        }
+
+        uncc->sampling_type = avio_r8(pb);
+        uncc->interleave_type = avio_r8(pb);
+        uncc->block_size = avio_r8(pb);
+
+        uncc->block_flags = avio_r8(pb);
+
+        uncc->pixel_size = avio_rb32(pb);
+        uncc->row_align_size = avio_rb32(pb);
+        uncc->tile_align_size = avio_rb32(pb);
+        uncc->num_tile_cols_minus_one = avio_rb32(pb);
+        uncc->num_tile_rows_minus_one = avio_rb32(pb);
     } else {
-        av_log(c->fc, AV_LOG_WARNING, "Unknown uncC version %d\n", version);
+        av_log(c->fc, AV_LOG_ERROR, "uncC: unknown version: %"PRIu8"\n", uncc->version);
         return AVERROR_INVALIDDATA;
+    }
+
+    return 0;
+}
+
+static int mov_read_cmpd(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+{
+    AVStream *st;
+    MOVStreamContext *sc;
+    uint32_t comp_count;
+    MOVCmpd *cmpd;
+    uint16_t *types;
+    int64_t minimum_size;
+
+    if (c->fc->nb_streams < 1)
+        return 0;
+    st = c->fc->streams[c->fc->nb_streams - 1];
+    sc = st->priv_data;
+
+    if (sc->cmpd) {
+        av_log(c->fc, AV_LOG_ERROR, "cmpd: Multiple cmpd boxes found\n");
+        return AVERROR_INVALIDDATA;
+    }
+
+    if (atom.size < 4) {
+        av_log(c->fc, AV_LOG_ERROR, "cmpd: box too small\n");
+        return AVERROR_INVALIDDATA;
+    }
+
+    sc->cmpd = av_mallocz(sizeof(*sc->cmpd));
+    if (!sc->cmpd)
+        return AVERROR(ENOMEM);
+    cmpd = sc->cmpd;
+
+    cmpd->component_count = avio_rb32(pb);
+    comp_count = cmpd->component_count;
+
+    if (comp_count == 0) {
+        av_log(c->fc, AV_LOG_ERROR, "cmpd: component_count is zero\n");
+        return AVERROR_INVALIDDATA;
+    }
+
+    minimum_size = 4 + (int64_t)comp_count * sizeof(*types);
+
+    if (atom.size < minimum_size) {
+        av_log(c->fc, AV_LOG_ERROR, "cmpd: box too small\n");
+        return AVERROR_INVALIDDATA;
+    }
+
+    cmpd->component_types = av_calloc(comp_count, sizeof(*types));
+    if (!cmpd->component_types)
+        return AVERROR(ENOMEM);
+    types = cmpd->component_types;
+
+    for (uint32_t i = 0; i < comp_count; i++) {
+        types[i] = avio_rb16(pb);
+        if (types[i] >= 0x8000) {
+            avpriv_request_sample(c->fc, "cmpd: component_type_uri");
+            return AVERROR_PATCHWELCOME;
+        }
     }
 
     return 0;
@@ -11046,6 +11390,7 @@ static const MOVParseTableEntry mov_default_parse_table[] = {
 { MKTAG('a','l','a','c'), mov_read_alac }, /* alac specific atom */
 { MKTAG('a','v','c','C'), mov_read_glbl },
 { MKTAG('u','n','c','C'), mov_read_uncc },
+{ MKTAG('c','m','p','d'), mov_read_cmpd },
 { MKTAG('p','a','s','p'), mov_read_pasp },
 { MKTAG('c','l','a','p'), mov_read_clap },
 { MKTAG('c','d','s','c'), mov_read_cdsc_rndr },
@@ -11610,13 +11955,10 @@ static void mov_free_stream_context(AVFormatContext *s, AVStream *st)
             av_vorbis_parse_free(&sc->vorbis[i].parse);
     av_freep(&sc->vorbis);
 
-    if (sc->extradata)
-        for (int i = 0; i < sc->stsd_count; i++)
-            av_free(sc->extradata[i]);
-    av_freep(&sc->extradata);
-    av_freep(&sc->extradata_size);
+    mov_free_stsd(sc, sc->stsd_count);
 
     mov_free_encryption_index(&sc->cenc.encryption_index);
+    av_freep(&sc->cenc.sample_frags);
     av_encryption_info_free(sc->cenc.default_encrypted_sample);
     av_aes_ctr_free(sc->cenc.aes_ctr);
     av_freep(&sc->cenc.aes_ctx);
@@ -11626,6 +11968,15 @@ static void mov_free_stream_context(AVFormatContext *s, AVStream *st)
     av_freep(&sc->mastering);
     av_freep(&sc->coll);
     av_freep(&sc->ambient);
+
+    if (sc->uncc) {
+        av_freep(&sc->uncc->components);
+        av_freep(&sc->uncc);
+    }
+    if (sc->cmpd) {
+        av_freep(&sc->cmpd->component_types);
+        av_freep(&sc->cmpd);
+    }
 
 #if CONFIG_IAMFDEC
     if (sc->iamf)
@@ -13193,6 +13544,51 @@ static void fix_stream_ids(AVFormatContext *s)
     }
 }
 
+/**
+ * @param index position in the original sample table
+ * @param packet_index position in the packet index after applying edits
+ * @return the zero-based sample description, or a value outside stsd_count if unknown
+ */
+static unsigned mov_sample_stsd(MOVStreamContext *sc, int64_t index,
+                                int packet_index)
+{
+    unsigned i, start = 0, end = sc->stsc_count;
+
+    if (sc->pseudo_stream_id >= 0)
+        return sc->pseudo_stream_id;
+    if (sc->stsd_count == 1)
+        return 0;
+
+    if (sc->stsc_fragment_count && packet_index >= sc->stsc_data[end].index) {
+        start = end;
+        end += sc->stsc_fragment_count;
+        index = packet_index;
+    }
+    if (start == end)
+        return UINT_MAX;
+
+    i = FFMAX(start, FFMIN(sc->stsc_index, end - 1));
+    /* Keep sequential playback on the cached run or its successor. */
+    if (i + 1 < end && sc->stsc_data[i + 1].index <= index)
+        i++;
+    if (sc->stsc_data[i].index > index ||
+        (i + 1 < end && sc->stsc_data[i + 1].index <= index)) {
+        while (end - start > 1) {
+            unsigned int mid = start + (end - start) / 2;
+
+            if (sc->stsc_data[mid].index <= index)
+                start = mid;
+            else
+                end = mid;
+        }
+        i = start;
+    }
+    sc->stsc_index = i;
+    if (sc->stsc_data[i].index > index)
+        return UINT_MAX;
+    return sc->stsc_data[i].id - 1U;
+}
+
 static int mov_read_header(AVFormatContext *s)
 {
     MOVContext *mov = s->priv_data;
@@ -13275,18 +13671,28 @@ static int mov_read_header(AVFormatContext *s)
         uint32_t dvdsub_clut[FF_DVDCLUT_CLUT_LEN] = {0};
         fix_timescale(mov, sc);
 
-        /* Set the primary extradata based on the first Sample if it doesn't reference the first stsd entry. */
-        if (sc->stsc_count && sc->extradata_size && !sc->iamf &&
-            sc->stsc_data[0].id > 1 && sc->stsc_data[0].id <= sc->stsd_count) {
-            sc->last_stsd_index = sc->stsc_data[0].id - 1;
-            av_freep(&st->codecpar->extradata);
-            st->codecpar->extradata_size = sc->extradata_size[sc->last_stsd_index];
-            if (sc->extradata_size[sc->last_stsd_index]) {
-                st->codecpar->extradata = av_mallocz(sc->extradata_size[sc->last_stsd_index] + AV_INPUT_BUFFER_PADDING_SIZE);
-                if (!st->codecpar->extradata)
-                    return AVERROR(ENOMEM);
-                memcpy(st->codecpar->extradata, sc->extradata[sc->last_stsd_index], sc->extradata_size[sc->last_stsd_index]);
+        /* The decoder starts with the extradata of the first sample. */
+        sc->last_stsd_index = UINT_MAX;
+        if (sc->stsd_data && !sc->iamf) {
+            unsigned index = sti->nb_index_entries ?
+                             mov_sample_stsd(sc, sc->current_index, sc->current_sample) : 0;
+            const MOVSampleDescription *desc;
+
+            if (index >= sc->stsd_count)
+                index = 0;
+            desc = &sc->stsd_data[index];
+            if (index && desc->extradata_size) {
+                err = ff_alloc_extradata(st->codecpar, desc->extradata_size);
+                if (err < 0)
+                    return err;
+                memcpy(st->codecpar->extradata, desc->extradata, desc->extradata_size);
+                if (st->codecpar->codec_id == AV_CODEC_ID_ALAC)
+                    mov_finalize_stsd_alac(st);
+            } else if (index) {
+                av_freep(&st->codecpar->extradata);
+                st->codecpar->extradata_size = 0;
             }
+            sc->last_stsd_index = index;
         }
 
         if (st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO &&
@@ -13502,34 +13908,6 @@ static int mov_switch_root(AVFormatContext *s, int64_t target, int index)
     return 1;
 }
 
-static int mov_change_extradata(AVStream *st, AVPacket *pkt)
-{
-    MOVStreamContext *sc = st->priv_data;
-    uint8_t *side, *extradata;
-    int extradata_size;
-
-    /* Save the current index. */
-    sc->last_stsd_index = sc->stsc_data[sc->stsc_index].id - 1;
-
-    /* The last packet read with this description need not be the preceding packet. */
-    if (sc->vorbis && sc->vorbis[sc->last_stsd_index].parse)
-        av_vorbis_parse_reset(sc->vorbis[sc->last_stsd_index].parse);
-
-    /* Notify the decoder that extradata changed. */
-    extradata_size = sc->extradata_size[sc->last_stsd_index];
-    extradata = sc->extradata[sc->last_stsd_index];
-    if (st->discard != AVDISCARD_ALL && extradata_size > 0 && extradata) {
-        side = av_packet_new_side_data(pkt,
-                                       AV_PKT_DATA_NEW_EXTRADATA,
-                                       extradata_size);
-        if (!side)
-            return AVERROR(ENOMEM);
-        memcpy(side, extradata, extradata_size);
-    }
-
-    return 0;
-}
-
 static int get_eia608_packet(AVIOContext *pb, AVPacket *pkt, int src_size)
 {
     /* We can't make assumptions about the structure of the payload,
@@ -13599,8 +13977,8 @@ static int get_eia608_packet(AVIOContext *pb, AVPacket *pkt, int src_size)
     return ret;
 }
 
-static int mov_finalize_packet(AVFormatContext *s, AVStream *st, AVIndexEntry *sample,
-                                int64_t current_index, AVPacket *pkt)
+static void mov_finalize_packet(AVFormatContext *s, AVStream *st,
+                                const AVIndexEntry *sample, AVPacket *pkt)
 {
     MOVContext *mov = s->priv_data;
     MOVStreamContext *sc = st->priv_data;
@@ -13660,26 +14038,51 @@ static int mov_finalize_packet(AVFormatContext *s, AVStream *st, AVIndexEntry *s
     }
     pkt->flags |= sample->flags & AVINDEX_KEYFRAME ? AV_PKT_FLAG_KEY : 0;
     pkt->pos = sample->pos;
+}
 
-    /* Multiple stsd handling. */
-    if (sc->stsc_data) {
-        if (sc->stsc_data[sc->stsc_index].id > 0 &&
-            sc->stsc_data[sc->stsc_index].id - 1 < sc->stsd_count &&
-            sc->stsc_data[sc->stsc_index].id - 1 != sc->last_stsd_index) {
-            int ret = mov_change_extradata(st, pkt);
-            if (ret < 0)
-                return ret;
-        }
+static int mov_add_stsd_side_data(AVFormatContext *s, AVStream *st,
+                                  int64_t current_index, int packet_index, AVPacket *pkt)
+{
+    MOVStreamContext *sc = st->priv_data;
+    const MOVSampleDescription *desc;
+    unsigned index;
+    uint8_t *side;
 
-        /* Update the stsc index for the next sample */
-        sc->stsc_sample++;
-        if (mov_stsc_index_valid(sc->stsc_index, sc->stsc_count) &&
-            mov_get_stsc_samples(sc, sc->stsc_index) == sc->stsc_sample) {
-            sc->stsc_index++;
-            sc->stsc_sample = 0;
+    /* Empty or corrupt packets may be dropped before reaching the decoder. */
+    if (!sc->stsd_data || !pkt->size ||
+        ((pkt->flags & AV_PKT_FLAG_CORRUPT) && (s->flags & AVFMT_FLAG_DISCARD_CORRUPT)))
+        return 0;
+
+    index = mov_sample_stsd(sc, current_index, packet_index);
+    if (index >= sc->stsd_count)
+        return 0;
+
+    desc = &sc->stsd_data[index];
+    if (desc->palette && desc->palette != sc->last_palette) {
+        if (!sc->last_palette || memcmp(desc->palette, sc->last_palette, AVPALETTE_SIZE)) {
+            side = av_packet_new_side_data(pkt, AV_PKT_DATA_PALETTE, AVPALETTE_SIZE);
+            if (!side)
+                return AVERROR(ENOMEM);
+            memcpy(side, desc->palette, AVPALETTE_SIZE);
         }
     }
+    if (index == sc->last_stsd_index)
+        goto done;
 
+    if (sc->stsd_count > 1 && desc->extradata_size) {
+        side = av_packet_new_side_data(pkt, AV_PKT_DATA_NEW_EXTRADATA, desc->extradata_size);
+        if (!side)
+            return AVERROR(ENOMEM);
+        memcpy(side, desc->extradata, desc->extradata_size);
+    }
+    /* The last packet read with this description need not be the preceding packet. */
+    if (sc->vorbis && sc->vorbis[index].parse)
+        av_vorbis_parse_reset(sc->vorbis[index].parse);
+
+    sc->last_stsd_index = index;
+done:
+    if (desc->palette)
+        sc->last_palette = desc->palette;
     return 0;
 }
 
@@ -13691,7 +14094,7 @@ static int mov_read_packet(AVFormatContext *s, AVPacket *pkt)
     AVStream *st = NULL;
     FFStream *avsti = NULL;
     int64_t current_index;
-    int ret;
+    int packet_index, ret;
     int i;
     mov->fc = s;
  retry:
@@ -13716,6 +14119,9 @@ static int mov_read_packet(AVFormatContext *s, AVPacket *pkt)
             // Clear current sample
             mov_current_sample_set(msc, 0);
             msc->tts_index = 0;
+            msc->stbl_index_entries = 0;
+            msc->stsc_count = 0;
+            msc->stsc_fragment_count = 0;
 
             // Discard current index entries
             avsti = ffstream(avst);
@@ -13740,6 +14146,7 @@ static int mov_read_packet(AVFormatContext *s, AVPacket *pkt)
     sc = st->priv_data;
     /* must be done just before reading, to avoid infinite loop on sample */
     current_index = sc->current_index;
+    packet_index = sc->current_sample;
     mov_current_sample_inc(sc);
 
     // Multi-extent items must not be clipped at the next root atom: their
@@ -13774,7 +14181,8 @@ static int mov_read_packet(AVFormatContext *s, AVPacket *pkt)
         else if (sc->iamf) {
             int64_t pts, dts, pos, duration;
             int flags, size = sample->size;
-            ret = mov_finalize_packet(s, st, sample, current_index, pkt);
+            mov_finalize_packet(s, st, sample, pkt);
+            ret = 0;
             pts = pkt->pts; dts = pkt->dts;
             pos = pkt->pos; flags = pkt->flags;
             duration = pkt->duration;
@@ -13867,26 +14275,13 @@ static int mov_read_packet(AVFormatContext *s, AVPacket *pkt)
                 return ret;
         }
 #endif
-        if (sc->has_palette) {
-            uint8_t *pal;
-
-            pal = av_packet_new_side_data(pkt, AV_PKT_DATA_PALETTE, AVPALETTE_SIZE);
-            if (!pal) {
-                av_log(mov->fc, AV_LOG_ERROR, "Cannot append palette to packet\n");
-            } else {
-                memcpy(pal, sc->palette, AVPALETTE_SIZE);
-                sc->has_palette = 0;
-            }
-        }
         if (st->codecpar->codec_id == AV_CODEC_ID_MP3 && !ffstream(st)->need_parsing && pkt->size > 4) {
             if (ff_mpa_check_header(AV_RB32(pkt->data)) < 0)
                 ffstream(st)->need_parsing = AVSTREAM_PARSE_FULL;
         }
     }
 
-    ret = mov_finalize_packet(s, st, sample, current_index, pkt);
-    if (ret < 0)
-        return ret;
+    mov_finalize_packet(s, st, sample, pkt);
 
     if (st->discard == AVDISCARD_ALL)
         goto retry;
@@ -13894,10 +14289,14 @@ static int mov_read_packet(AVFormatContext *s, AVPacket *pkt)
     if (mov->aax_mode)
         aax_filter(pkt->data, pkt->size, mov);
 
-    ret = cenc_filter(mov, st, sc, pkt, current_index);
+    ret = cenc_filter(mov, sc, pkt, current_index);
     if (ret < 0) {
         return ret;
     }
+
+    ret = mov_add_stsd_side_data(s, st, current_index, packet_index, pkt);
+    if (ret < 0)
+        return ret;
 
     return mov_end_trim(st, pkt, current_index);
 }
@@ -14232,21 +14631,6 @@ static int mov_seek_stream(AVFormatContext *s, AVStream *st, int64_t timestamp,
         }
     }
 
-    /* adjust stsd index */
-    if (sc->chunk_count) {
-        time_sample = 0;
-        for (i = 0; i < sc->stsc_count; i++) {
-            int64_t next = time_sample + mov_get_stsc_samples(sc, i);
-            if (next > sc->current_sample) {
-                sc->stsc_index = i;
-                sc->stsc_sample = sc->current_sample - time_sample;
-                break;
-            }
-            av_assert0(next == (int)next);
-            time_sample = next;
-        }
-    }
-
     return sample;
 }
 
@@ -14288,6 +14672,13 @@ static int mov_read_seek(AVFormatContext *s, int stream_index, int64_t sample_ti
     sample = mov_seek_stream(s, st, sample_time, recovery_target, flags);
     if (sample < 0)
         return sample;
+
+    /* Resend sample-description side data after flushing queued packets. */
+    for (i = 0; i < s->nb_streams; i++) {
+        MOVStreamContext *sc = s->streams[i]->priv_data;
+        sc->last_stsd_index = UINT_MAX;
+        sc->last_palette = NULL;
+    }
 
     if (mc->seek_individually) {
         /* adjust seek timestamp to found sample timestamp */

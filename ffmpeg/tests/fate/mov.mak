@@ -53,8 +53,10 @@ fate-mov-vpcc-reserved-color-tags: CMD = run ffprobe$(PROGSSUF)$(EXESUF) -v erro
     -show_entries stream=color_primaries,color_transfer,color_space -of default=nw=1 \
     $(TARGET_SAMPLES)/mov/vpcc-reserved-color-tags.mp4
 
-FATE_MOV-$(call DEMDEC, MOV, RAWVIDEO) += fate-mov-uncv-rgb24
+FATE_MOV-$(call DEMDEC, MOV, RAWVIDEO) += fate-mov-uncv-rgb24 \
+                                         fate-mov-uncv-gray8
 fate-mov-uncv-rgb24: CMD = framecrc -i $(TARGET_SAMPLES)/mov/uncv-rgb24.mp4
+fate-mov-uncv-gray8: CMD = framecrc -i $(TARGET_SAMPLES)/mov/uncv-gray8.mp4
 
 # Qclp with a version 0 sound description, no frame size stored;
 # 30 packets cross the first 25-packet chunk
@@ -325,7 +327,7 @@ FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call TRANSCODE, TTML SUBRIP, MP4 MOV, SRT_DEMU
 fate-mov-mp4-ttml-stpp: CMD = transcode srt $(TARGET_SAMPLES)/sub/SubRip_capability_tester.srt mp4 "-map 0:s -c:s ttml -time_base:s 1:1000" "-map 0 -c copy" "-of json -show_entries packet:stream=index,codec_type,codec_tag_string,codec_tag,codec_name,time_base,start_time,duration_ts,duration,nb_frames,nb_read_packets:stream_tags"
 fate-mov-mp4-ttml-dfxp: CMD = transcode srt $(TARGET_SAMPLES)/sub/SubRip_capability_tester.srt mp4 "-map 0:s -c:s ttml -time_base:s 1:1000 -tag:s dfxp -strict unofficial" "-map 0 -c copy" "-of json -show_entries packet:stream=index,codec_type,codec_tag_string,codec_tag,codec_name,time_base,start_time,duration_ts,duration,nb_frames,nb_read_packets:stream_tags"
 
-FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call TRANSCODE, TTML SUBRIP, MP4 MOV, LAVFI_INDEV SMPTEHDBARS_FILTER SRT_DEMUXER MPEG2VIDEO_ENCODER TTML_MUXER RAWVIDEO_MUXER) += fate-mov-mp4-fragmented-ttml-stpp
+FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call TRANSCODE, TTML SUBRIP, MP4 MOV, LAVFI_INDEV WRAPPED_AVFRAME_DECODER SMPTEHDBARS_FILTER SRT_DEMUXER MPEG2VIDEO_ENCODER TTML_MUXER DATA_MUXER) += fate-mov-mp4-fragmented-ttml-stpp
 fate-mov-mp4-fragmented-ttml-stpp: CMD = transcode srt $(TARGET_SAMPLES)/sub/SubRip_capability_tester.srt mp4 \
   "-map 1:v -map 0:s \
    -c:v mpeg2video -b:v 2M -g 48 -sc_threshold 1000000000 \
@@ -336,7 +338,7 @@ fate-mov-mp4-fragmented-ttml-stpp: CMD = transcode srt $(TARGET_SAMPLES)/sub/Sub
   "-f lavfi -i smptehdbars=duration=24.5245:size=320x180:rate=24000/1001,format=yuv420p" \
   "" "" "data"
 
-FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call TRANSCODE, TTML SUBRIP, ISMV MOV, LAVFI_INDEV SMPTEHDBARS_FILTER SRT_DEMUXER MPEG2VIDEO_ENCODER TTML_MUXER RAWVIDEO_MUXER) += fate-mov-mp4-fragmented-ttml-dfxp
+FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call TRANSCODE, TTML SUBRIP, ISMV MOV, LAVFI_INDEV WRAPPED_AVFRAME_DECODER SMPTEHDBARS_FILTER SRT_DEMUXER MPEG2VIDEO_ENCODER TTML_MUXER DATA_MUXER) += fate-mov-mp4-fragmented-ttml-dfxp
 fate-mov-mp4-fragmented-ttml-dfxp: CMD = transcode srt $(TARGET_SAMPLES)/sub/SubRip_capability_tester.srt ismv \
   "-map 1:v -map 0:s \
    -c:v mpeg2video -b:v 2M -g 48 -sc_threshold 1000000000 \
@@ -359,11 +361,39 @@ $(eval $(call FATE_MOV_CENC_TEST,h264_iso,H264,matroska,MATROSKA,h264/dts_5frame
 $(eval $(call FATE_MOV_CENC_TEST,hevc,HEVC,hevc,HEVC,hevc-conformance/ipcm_A_NEC_3.bit))
 $(eval $(call FATE_MOV_CENC_TEST,hevc_iso,HEVC,mov,MOV,hevc/extradata-reload-multi-stsd.mov))
 
-# Two encrypted tracks sharing each moof.
+# Interleave two encrypted tracks in each moof after normalizing omit_tfhd_offset.
 FATE_MOV_FFMPEG_SAMPLES-$(call REMUX, MP4 MOV, AAC_DECODER) += fate-mov-aac-cenc-frag-2tracks
 fate-mov-aac-cenc-frag-2tracks: CMD = transcode mp4 $(TARGET_SAMPLES)/aac/al04_44.mp4 mp4 \
-  "-map 0:a -map 0:a -t 0.2 -c:a copy -movflags +empty_moov -frag_duration 50000 -encryption_scheme cenc-aes-ctr -encryption_key 00112233445566778899aabbccddeeff -encryption_kid 00112233445566778899aabbccddeeff" \
+  "-map 0:a -map 0:a -t 0.2 -c:a copy -movflags +empty_moov+omit_tfhd_offset -frag_interleave 1 -frag_duration 50000 -encryption_scheme cenc-aes-ctr -encryption_key 00112233445566778899aabbccddeeff -encryption_kid 00112233445566778899aabbccddeeff" \
   "-map 0:a -c copy" "" "" "-decryption_key 00112233445566778899aabbccddeeff"
+
+# CENC records in both the initial sample table and later fragments, with edits.
+FATE_MOV_FFMPEG_SAMPLES-$(call REMUX, MP4 MOV, AAC_DECODER) += fate-mov-aac-cenc-initial-moov
+fate-mov-aac-cenc-initial-moov: CMD = transcode mov $(TARGET_SAMPLES)/aac/al04_44.mp4 mp4 \
+  "-map 0:a -t 0.12 -c:a copy -movflags +frag_every_frame -use_editlist 1 -avoid_negative_ts disabled -encryption_scheme cenc-aes-ctr -encryption_key 00112233445566778899aabbccddeeff -encryption_kid 00112233445566778899aabbccddeeff" \
+  "-c:a copy" "" "" "-decryption_key 00112233445566778899aabbccddeeff"
+
+# Read a later fragment before indexing earlier fragments in the same file.
+FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call DEMMUX, MOV, MP4) += fate-mov-aac-cenc-seek
+fate-mov-aac-cenc-seek: CMD = run_with_temp \
+  "ffmpeg$(PROGSSUF)$(EXESUF) -nostdin -v error -i $(TARGET_SAMPLES)/aac/al04_44.mp4 \
+  -map 0:a -c:a copy -t 0.8 -movflags +global_sidx -frag_duration 100000 \
+  -encryption_scheme cenc-aes-ctr -encryption_key 00112233445566778899aabbccddeeff -encryption_kid 00112233445566778899aabbccddeeff \
+  -bitexact -f mp4 -y" \
+  "ffprobe$(PROGSSUF)$(EXESUF) -v error -nofind_stream_info \
+  -decryption_key 00112233445566778899aabbccddeeff \
+  -read_intervals 0.6%+\#1,0.2%+\#1,0.6%+\#1,0%+\#1 \
+  -show_packets -show_data_hash CRC32 -show_entries packet=pts,dts,duration,data_hash:packet_side_data= -of compact" mp4
+
+# Initial moov and fragment headers larger than the non-seekable output buffer.
+FATE_MOV_FFMPEG_SAMPLES-$(call REMUX, MP4 MOV, AAC_DECODER MD5_MUXER PIPE_PROTOCOL) += fate-mov-aac-cenc-pipe
+fate-mov-aac-cenc-pipe: CMD = ffmpeg -bitexact -stream_loop 24 -i $(TARGET_SAMPLES)/aac/al04_44.mp4 \
+  -map 0:a -t 200 -c:a copy -frag_duration 100000000 \
+  -encryption_scheme cenc-aes-ctr -encryption_key 00112233445566778899aabbccddeeff -encryption_kid 00112233445566778899aabbccddeeff \
+  -bitexact -f mp4 pipe:1 > "$$outfile.mp4" && \
+  do_md5sum "$$outfile.mp4" && \
+  ffmpeg -xerror -bitexact -decryption_key 00112233445566778899aabbccddeeff -i pipe:0 -c:a copy -f md5 - < "$$outfile.mp4" ; \
+  ret=$$? ; rm -f "$$outfile.mp4" ; test $$ret -eq 0
 
 # The empty moov written by delay_moov must not count the buffered audio.
 FATE_MOV_FFMPEG_FFPROBE-$(call ALLYES, PCM_S16LE_DECODER PCM_S16LE_ENCODER WAV_DEMUXER MOV_MUXER MOV_DEMUXER FRAMECRC_MUXER FILE_PROTOCOL PIPE_PROTOCOL) += fate-mov-pcm-delay-moov
@@ -505,10 +535,27 @@ fate-mov-aac-head-skip-duration: CMD = transcode mov $(TARGET_SAMPLES)/audiomatc
 FATE_MOV_FFMPEG_SAMPLES-$(call REMUX, MOV, QDMC_DECODER) += fate-mov-qdmc-remux
 fate-mov-qdmc-remux: CMD = transcode mov $(TARGET_SAMPLES)/qdmc/rumcoke.mov mov "-c copy -t 0.4" "-c copy"
 
-# Reserved colour values must not be written to colr
+# Preserve code point 3 even though the reader reports it as unspecified.
 FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call REMUX, MP4 MOV, H264_PARSER H264_DECODER) += fate-mov-colr-reserved-color-tags
 fate-mov-colr-reserved-color-tags: CMD = stream_remux mov $(TARGET_SAMPLES)/mov/test_iibbibb.mp4 "" mp4 \
     "-map 0:v -frames:v 1 -color_primaries 3 -color_trc 3 -colorspace 3" "" "-c:v copy" \
+    "-select_streams v -show_entries stream=color_primaries,color_transfer,color_space -of default=nw=1"
+
+# Preserve caller-supplied byte-sized codes even when the reader has no name for them.
+FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call REMUX, MOV, H264_PARSER H264_DECODER) += fate-mov-colr-forward-color-tags
+fate-mov-colr-forward-color-tags: CMD = stream_remux mov $(TARGET_SAMPLES)/mov/test_iibbibb.mp4 "" mov \
+    "-map 0:v -frames:v 1 -color_primaries 255 -color_trc 255 -colorspace 255" "" "-c:v copy" \
+    "-select_streams v -show_entries stream=color_primaries,color_transfer,color_space -of default=nw=1"
+
+FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call REMUX, MP4 MOV, H264_PARSER H264_DECODER) += fate-mov-mp4-colr-forward-color-tags
+fate-mov-mp4-colr-forward-color-tags: CMD = stream_remux mov $(TARGET_SAMPLES)/mov/test_iibbibb.mp4 "" mp4 \
+    "-map 0:v -frames:v 1 -color_primaries 255 -color_trc 255 -colorspace 255" "" "-c:v copy" \
+    "-select_streams v -show_entries stream=color_primaries,color_transfer,color_space -of default=nw=1"
+
+# nclx keeps CICP codes that nclc aliases or cannot signal.
+FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call REMUX, MP4 MOV, H264_PARSER H264_DECODER) += fate-mov-mp4-colr-distinct-color-tags
+fate-mov-mp4-colr-distinct-color-tags: CMD = stream_remux mov $(TARGET_SAMPLES)/mov/test_iibbibb.mp4 "" mp4 \
+    "-map 0:v -frames:v 1 -color_primaries smpte240m -color_trc bt2020-10 -colorspace rgb" "" "-c:v copy" \
     "-select_streams v -show_entries stream=color_primaries,color_transfer,color_space -of default=nw=1"
 
 # nclc signals gamma 2.8 as an unspecified transfer with a gama atom
@@ -716,7 +763,7 @@ fate-mov-trun-large-sample-duration: CMD = run_with_patched_temp \
     -movflags empty_moov+frag_keyframe+default_base_moof -f mp4 -y" \
     "ffprobe$(PROGSSUF)$(EXESUF) -show_packets \
     -show_entries packet=pts,dts,duration -print_format compact \
-    -select_streams v -v 0" mp4 923 "\\0377\\0377\\0377\\0377"
+    -select_streams v -v 0" mp4 919 "\\0377\\0377\\0377\\0377"
 
 # An explicitly empty sample must not prevent reading the following fragment.
 # Set the last sample size in the first trun to zero; its unreferenced payload
@@ -729,7 +776,7 @@ fate-mov-trun-zero-sample-size: CMD = run_with_patched_temp \
     -movflags empty_moov+frag_keyframe+default_base_moof -f mp4 -y" \
     "ffprobe$(PROGSSUF)$(EXESUF) -fflags +noparse+nofillin -show_packets \
     -show_entries packet=pts,dts,duration,size,pos -print_format compact \
-    -select_streams v -v 0" mp4 927 "\\0000\\0000\\0000\\0000"
+    -select_streams v -v 0" mp4 923 "\\0000\\0000\\0000\\0000"
 
 # Version 0 composition offsets are unsigned: an offset of 2^31 is accepted.
 FATE_MOV_FFMPEG-$(call ALLYES, COLOR_FILTER MPEG4_ENCODER MP4_MUXER FILE_PROTOCOL) \
@@ -812,9 +859,7 @@ FATE_MOV_FFMPEG_SAMPLES-$(call REMUX, MP4 MXF, MOV_DEMUXER H264_DECODER H264_PAR
 fate-mov-mp4-frag-open-gop-wait: CMD = transcode mxf $(TARGET_SAMPLES)/h264/SonyXAVC_LongGOP_green_pixelation_early_Frames.MXF mp4 \
     "-map 0:v -map 0:a:0 -c copy -movflags +negative_cts_offsets+delay_moov -use_editlist 0 -frag_size 1 -write_btrt 0" "-c copy"
 
-FATE_MOV_FFMPEG_FFPROBE-$(call ALLYES, LAVFI_INDEV ANULLSRC_FILTER AFORMAT_FILTER \
-                                      PCM_S16$(if $(filter yes,$(HAVE_BIGENDIAN)),BE,LE)_DECODER \
-                                      PCM_S16BE_ENCODER                          \
+FATE_MOV_FFMPEG_FFPROBE-$(call ALLYES, ANULLSRC_FILTER PCM_S16BE_ENCODER \
                                       MOV_MUXER MOV_DEMUXER FILE_PROTOCOL)       \
                                       += fate-mov-stsd-v2-sample-rate-nan \
                                          fate-mov-stsd-v2-sample-rate-overflow \
@@ -830,11 +875,8 @@ FATE_MOV_FFMPEG_FFPROBE-$(call ALLYES, LAVFI_INDEV ANULLSRC_FILTER AFORMAT_FILTE
 # The diagnostic also identifies which check rejected the file: it prints the
 # double, while the later sample_rate check runs after the conversion and can
 # only report its result.
-#
-# The decoder dependency follows the host endianness, because the lavfi input
-# device describes its s16 output with the native-endian PCM codec id.
 MOV_STSD_V2_GEN = $(FFMPEG) -nostdin -v error \
-    -f lavfi -i anullsrc=cl=stereo:r=96000,aformat=sample_fmts=s16 \
+    -filter_complex anullsrc=cl=stereo:r=96000 \
     -t 0.01 -c:a pcm_s16be -threads 1 \
     -flags +bitexact -fflags +bitexact -movflags empty_moov+frag_keyframe \
     -f mov -y
