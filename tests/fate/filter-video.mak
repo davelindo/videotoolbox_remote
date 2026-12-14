@@ -269,6 +269,9 @@ fate-filter-thistogram-scroll: CMD = framecrc -lavfi testsrc2=s=65x49:r=1:d=1,fo
 FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FORMAT THISTOGRAM) += fate-filter-thistogram-alpha
 fate-filter-thistogram-alpha: CMD = framecrc -lavfi testsrc2=s=65x49:r=1:d=1,format=yuva444p,thistogram=components=15,format=yuv444p -flags +bitexact
 
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT THISTOGRAM REVERSE) += $(addprefix fate-filter-thistogram-reverse-, replace frame scroll rscroll)
+fate-filter-thistogram-reverse-%: CMD = framecrc -lavfi "testsrc2=s=64x48:r=5:d=1.2,scale=flags=accurate_rnd+bitexact,format=yuv420p,thistogram=width=2:envelope=1:components=1:slide=$(call FATE_TARGET_WORD,5),reverse"
+
 FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FORMAT HISTOGRAM) += fate-filter-histogram-overlay-alpha
 fate-filter-histogram-overlay-alpha: CMD = framecrc -lavfi testsrc2=s=65x49:r=1:d=1,format=yuva444p,histogram=components=15:display_mode=overlay,format=yuv444p -flags +bitexact
 
@@ -532,9 +535,11 @@ fate-filter-morpho-%: FMT = $(call FATE_TARGET_WORD,5)
 fate-filter-morpho-%: CMD = framecrc -lavfi "$(call FATE_TSRC2,$(call FATE_NE,$(FMT)))[a];$(call FATE_TSRC2,$(call FATE_NE,$(FMT)),8x8)[b];[a][b]morpho=mode=$(call FATE_TARGET_WORD,4),scale" -pix_fmt $(FMT)
 fate-filter-morpho-open-planes: CMD = framecrc -lavfi "$(call FATE_TSRC2,yuv444p)[a];$(call FATE_TSRC2,yuv444p,32x32)[b];[a][b]morpho=mode=open:planes=1"
 
-FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT ELBG) += fate-filter-elbg-rgb24 fate-filter-elbg-use-alpha-rgb24
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT ELBG) += fate-filter-elbg-rgb24 fate-filter-elbg-use-alpha-rgb24 fate-filter-elbg-pal8
 fate-filter-elbg-rgb24: CMD = framecrc -lavfi "$(call FATE_TSRC2,rgb24),elbg=l=8:seed=1"
 fate-filter-elbg-use-alpha-rgb24: CMD = framecrc -lavfi "$(call FATE_TSRC2,rgb24),elbg=l=8:seed=1:use_alpha=1"
+# the default l=256 makes ELBG write the whole palette
+fate-filter-elbg-pal8: CMD = framecrc -lavfi "$(call FATE_TSRC2,rgb24),elbg=seed=2:pal8=1"
 
 FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT FILLBORDERS) += $(addprefix fate-filter-fillborders-, \
     smear-yuv420p mirror-yuv420p fade-yuv420p reflect-yuv420p wrap-yuv420p \
@@ -709,14 +714,133 @@ FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT NEGATE DEFLICKER) += $(
 $(FATE_DEFLICKER): FMT = $(call FATE_TARGET_WORD,5)
 $(FATE_DEFLICKER): CMD = framecrc -lavfi "$(call FATE_TSRC2,$(call FATE_NE,$(FMT)),,1.2),negate=components=y:enable=not(mod(n\,3)),deflicker=s=4:m=$(call FATE_TARGET_WORD,4),scale" -frames:v 5 -pix_fmt $(FMT)
 
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT NEGATE DEFLICKER) += fate-filter-deflicker-short-median
+# three frames in a window of seven
+fate-filter-deflicker-short-median: CMD = framecrc -lavfi "$(call FATE_TSRC2,yuv420p,,0.6),negate=components=y:enable=eq(n\,1),deflicker=s=7:m=median"
+
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT NEGATE DEFLICKER) += fate-filter-deflicker-median
+fate-filter-deflicker-median: CMD = framecrc -lavfi "$(call FATE_TSRC2,yuv420p,,2),negate=components=y:enable=not(mod(n\,3)),deflicker=s=5:m=median" -frames:v 5
+
 FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT SETPTS DEJUDDER) += fate-filter-dejudder
 fate-filter-dejudder: CMD = framecrc -lavfi "$(call FATE_TSRC2,yuv420p,,1,12),setpts=N+floor(N/4),dejudder"
 
 FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT DESPILL) += fate-filter-despill-green-rgba
 fate-filter-despill-green-rgba: CMD = framecrc -lavfi "$(call FATE_TSRC2,rgba),despill=mix=0.3:expand=0.2:red=1:green=-0.5:blue=0.5:brightness=0.1,scale"
 
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT DRAWBOX) += fate-filter-drawbox-replace
+fate-filter-drawbox-replace: CMD = framecrc -lavfi "$(call FATE_TSRC2,yuva420p),drawbox=x=8:y=6:w=30:h=20:color=0x2080c040:t=fill:replace=1"
+
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT DRAWGRID) += $(addprefix fate-filter-drawgrid-, invert-bgr24 replace-rgba expr)
+fate-filter-drawgrid-invert-bgr24: CMD = framecrc -lavfi "$(call FATE_TSRC2,bgr24),drawgrid=w=16:h=12:t=2:c=invert"
+fate-filter-drawgrid-replace-rgba: CMD = framecrc -lavfi "$(call FATE_TSRC2,rgba),drawgrid=w=16:h=12:t=2:c=0x2080c040:replace=1"
+fate-filter-drawgrid-expr: CMD = framecrc -lavfi "$(call FATE_TSRC2,yuv420p),drawgrid=w=iw/4:h=ih/4:t=max(1\,ih/24):x=-iw/8:y=-ih/8:c=green"
+
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT ESTDIF) += fate-filter-estdif-parity-bff fate-filter-estdif-frame-yuv444p10le
+fate-filter-estdif-parity-bff: CMD = framecrc -lavfi "$(call FATE_TSRC2,yuv420p),estdif=parity=bff"
+fate-filter-estdif-frame-yuv444p10le: CMD = framecrc -lavfi "$(call FATE_TSRC2,yuv444p10),estdif=mode=frame,scale" -pix_fmt yuv444p10le
+
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT EQ) += fate-filter-eq
+fate-filter-eq: CMD = framecrc -lavfi "$(call FATE_TSRC2,yuva420p),eq=contrast=1.3:brightness=0.1:saturation=1.5:gamma=1.4"
+
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT EXPOSURE) += fate-filter-exposure
+fate-filter-exposure: CMD = framecrc -lavfi "$(call FATE_TSRC2,gbrpf32),exposure=exposure=1:black=-0.05,scale=flags=accurate_rnd+bitexact,format=gbrp"
+
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT EXTRACTPLANES) += fate-filter-extractplanes-gb-rgba64le
+fate-filter-extractplanes-gb-rgba64le: CMD = framecrc -lavfi "$(call FATE_TSRC2,rgba64le),extractplanes=g+b"
+
+ENTROPY_METADATA_DEPS = FFPROBE LAVFI_INDEV WRAPPED_AVFRAME_DECODER NULLSRC_FILTER \
+                        FORMAT_FILTER GEQ_FILTER ENTROPY_FILTER
+FATE_FILTER_FFPROBE-$(call ALLYES, $(ENTROPY_METADATA_DEPS)) += fate-filter-metadata-entropy
+# power-of-two probabilities keep the sums exact. V keeps its normal entropy
+# in frame 1 while its diff entropy rises
+fate-filter-metadata-entropy: CMD = run $(FILTER_METADATA_COMMAND) "nullsrc=s=8x8:r=5:d=0.4,format=yuv420p,geq=lum=16+32*mod(X\,2):cb=64+if(lt(X\,2)\,0\,X-1)*2:cr=128+X*(N+1),entropy,entropy=mode=diff"
+
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT FADE) += $(addprefix fate-filter-fade-, color-rgb24 time-yuv420p in-yuv444p10le alpha-yuva420p alpha-yuva444p10le)
+fate-filter-fade-color-rgb24: CMD = framecrc -lavfi "$(call FATE_TSRC2,rgb24,,1),fade=in:1:3:color=0xc08040"
+fate-filter-fade-time-yuv420p: CMD = framecrc -lavfi "$(call FATE_TSRC2,yuv420p,,1),fade=st=0.2:d=0.4"
+fate-filter-fade-in-yuv444p10le: CMD = framecrc -lavfi "$(call FATE_TSRC2,yuv444p10,,1),fade=in:1:3,scale" -pix_fmt yuv444p10le
+fate-filter-fade-alpha-yuva420p: CMD = framecrc -lavfi "$(call FATE_TSRC2,yuva420p,,1),fade=in:1:3:alpha=1"
+fate-filter-fade-alpha-yuva444p10le: CMD = framecrc -lavfi "$(call FATE_TSRC2,yuva444p10,,1),fade=in:1:3:alpha=1,scale" -pix_fmt yuva444p10le
+
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT FFTDNOIZ) += fate-filter-fftdnoiz-temporal
+fate-filter-fftdnoiz-temporal: CMD = framecrc -lavfi "$(call FATE_TSRC2,yuv420p,,0.6),fftdnoiz=sigma=20:prev=1:next=1:overlap=0.7:block=16"
+
+# ramps padded to [a,b,c,b] have no Nyquist term, so the output is
+# gray10 120+144*X+48*Y+16*N, Y 26+4*N, U 36+4*X, V 94+12*X+4*Y
+FFTFILT_WEIGHT = if(eq(X+Y\,0)\,0.5\,if(eq(Y\,0)\,0.75\,0.25))
+FATE_FILTER-$(call FILTERFRAMECRC, NULLSRC FORMAT GEQ SCALE FFTFILT) += fate-filter-fftfilt-gray10le
+FATE_FILTER-$(call FILTERFRAMECRC, NULLSRC FORMAT GEQ FFTFILT) += fate-filter-fftfilt-yuv420p
+fate-filter-fftfilt-gray10le: CMD = framecrc -lavfi "nullsrc=s=3x3:r=5:d=0.4,format=gray10,geq=lum=200+192*X+192*Y+32*N,fftfilt=dc_Y=5:weight_Y=$(FFTFILT_WEIGHT),scale" -pix_fmt gray10le
+fate-filter-fftfilt-yuv420p: CMD = framecrc -lavfi "nullsrc=s=6x6:r=5:d=0.4,format=yuv420p,geq=lum=32+8*N:cb=64+16*X:cr=128+16*X+16*Y,fftfilt=dc_Y=10:dc_U=20:dc_V=30:weight_Y=0.5:weight_U=0.25:weight_V=$(FFTFILT_WEIGHT)"
+
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT TELECINE FIELDMATCH) += fate-filter-fieldmatch-band-bff fate-filter-fieldmatch-pcn-bottom
+fate-filter-fieldmatch-band-bff: CMD = framecrc -lavfi "$(call FATE_TSRC2,yuv420p,,1),telecine,fieldmatch=mchroma=0:y0=10:y1=30:order=bff"
+fate-filter-fieldmatch-pcn-bottom: CMD = framecrc -lavfi "$(call FATE_TSRC2,yuv420p,,0.6),telecine,fieldmatch=field=bottom:mode=pcn"
+
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT TELECINE SPLIT NEGATE FIELDMATCH) += fate-filter-fieldmatch-ppsrc
+fate-filter-fieldmatch-ppsrc: CMD = framecrc -lavfi "$(call FATE_TSRC2,yuv420p,,1),telecine,split[a][b];[a]negate=enable=lt(n\,2)[m];[m][b]fieldmatch=ppsrc=1:mode=pcn_ub" -frames:v 4
+
+FATE_FLOODFILL_YUV = $(addprefix fate-filter-floodfill-, yuv444p yuv444p10le yuva444p yuva444p10le)
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT FLOODFILL) += fate-filter-floodfill-gray fate-filter-floodfill-gray10le
+FATE_FILTER-$(call FILTERFRAMECRC, NULLSRC FORMAT GEQ SCALE FLOODFILL) += $(FATE_FLOODFILL_YUV)
+fate-filter-floodfill-%: FMT = $(call FATE_TARGET_WORD,4)
+fate-filter-floodfill-%: FLOODFILL_SRC = $(call FATE_TSRC2,$(call FATE_NE,$(FMT)))
+# each border around the seed differs in one component only, by 256 in
+# 10-bit to catch comparisons of the low 8 bits
+$(FATE_FLOODFILL_YUV): FLOODFILL_SRC = nullsrc=s=64x48:r=5:d=0.4,format=$(call FATE_NE,$(FMT)),geq=lum=64+N+$(FLOODFILL_STEP)*eq(Y\,8):cb=100+$(FLOODFILL_STEP)*eq(Y\,39):cr=180+$(FLOODFILL_STEP)*eq(X\,12)$(FLOODFILL_ALPHA)
+fate-filter-floodfill-yuv444p fate-filter-floodfill-yuva444p: FLOODFILL_STEP = 32
+fate-filter-floodfill-yuv444p10le fate-filter-floodfill-yuva444p10le: FLOODFILL_STEP = 256
+fate-filter-floodfill-yuva444p fate-filter-floodfill-yuva444p10le: FLOODFILL_ALPHA = :a=192+$(FLOODFILL_STEP)*eq(X\,51)
+fate-filter-floodfill-%: CMD = framecrc -lavfi "$(FLOODFILL_SRC),floodfill=$(FLOODFILL_ARGS),scale" -pix_fmt $(FMT)
+fate-filter-floodfill-gray: FLOODFILL_ARGS = x=2:y=2:s0=-1:d0=200
+fate-filter-floodfill-gray10le: FLOODFILL_ARGS = x=2:y=2:s0=-1:d0=700
+fate-filter-floodfill-yuv444p: FLOODFILL_ARGS = x=36:y=32:s0=-1:s1=-1:s2=-1:d0=200:d1=64:d2=128
+fate-filter-floodfill-yuv444p10le: FLOODFILL_ARGS = x=36:y=32:s0=-1:s1=-1:s2=-1:d0=700:d1=64:d2=128
+fate-filter-floodfill-yuva444p: FLOODFILL_ARGS = x=36:y=32:s0=-1:s1=-1:s2=-1:s3=-1:d0=200:d1=64:d2=128:d3=32
+fate-filter-floodfill-yuva444p10le: FLOODFILL_ARGS = x=36:y=32:s0=-1:s1=-1:s2=-1:s3=-1:d0=700:d1=64:d2=128:d3=32
+
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT FRAMEPACK) += fate-filter-framepack-columns-yuv420p16le
+fate-filter-framepack-columns-yuv420p16le: LEFT  = $(call FATE_TSRC2,yuv420p16)
+fate-filter-framepack-columns-yuv420p16le: RIGHT = $(call FATE_TSRC2,yuv420p16,32x24),scale=64:48:flags=neighbor+bitexact
+fate-filter-framepack-columns-yuv420p16le: CMD = framecrc -lavfi "$(LEFT)[a];$(RIGHT)[b];[a][b]framepack=columns,scale" -pix_fmt yuv420p16le
+
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT GBLUR) += fate-filter-gblur-horizontal-gbrap16le fate-filter-gblur-anisotropic-yuv420p
+fate-filter-gblur-horizontal-gbrap16le: CMD = framecrc -lavfi "$(call FATE_TSRC2,gbrap16,64x32),gblur=sigma=1:sigmaV=0:planes=1,scale" -pix_fmt gbrap16le
+fate-filter-gblur-anisotropic-yuv420p:   CMD = framecrc -lavfi "$(call FATE_TSRC2,yuv420p,64x32),gblur=sigma=2:sigmaV=1:planes=1"
+
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT GEQ) += $(addprefix fate-filter-geq-, bilinear-gbrap16le nearest-yuv420p)
+FATE_GEQ_MEAN = (psum(X+1\,Y+1)-psum(X-2\,Y+1)-psum(X+1\,Y-2)+psum(X-2\,Y-2))/9
+fate-filter-geq-bilinear-gbrap16le: SRC = testsrc2=s=64x48:r=5:d=0.4:alpha=128,format=gbrap16le,scale,format=gbrap16
+fate-filter-geq-bilinear-gbrap16le: CMD = framecrc -lavfi "$(SRC),geq=r=$(FATE_GEQ_MEAN):g=p(X+0.5\,Y):a=p(W-1-X\,Y),scale" -pix_fmt gbrap16le
+fate-filter-geq-nearest-yuv420p: CMD = framecrc -lavfi "$(call FATE_TSRC2,yuv420p),geq=lum=$(FATE_GEQ_MEAN):cb=p(X+0.5\,Y):i=nearest"
+
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT HISTOGRAM) += fate-filter-histogram-coloronwhite-gbrap12le
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT THISTOGRAM) += fate-filter-thistogram-picture-yuv420p10le
+fate-filter-histogram-coloronwhite-gbrap12le: CMD = framecrc -lavfi "$(call FATE_TSRC2,gbrap12),histogram=colors_mode=coloronwhite:level_height=50:components=1,format=gbrap12,scale" -pix_fmt gbrap12le
+fate-filter-thistogram-picture-yuv420p10le: CMD = framecrc -lavfi "$(call FATE_TSRC2,yuv420p10),thistogram=width=2:slide=picture:envelope=1:components=1,format=yuva444p10,scale" -pix_fmt yuva444p10le
+
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT HQDN3D) += fate-filter-hqdn3d-yuv422p12le
+fate-filter-hqdn3d-yuv422p12le: CMD = framecrc -lavfi "$(call FATE_TSRC2,yuv422p12),hqdn3d=6:4:8:6,scale" -pix_fmt yuv422p12le
+
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT HUE) += fate-filter-hue-clip-yuva420p10le
+fate-filter-hue-clip-yuva420p10le: CMD = framecrc -lavfi "$(call FATE_TSRC2,yuva420p10),hue=H=PI/2:b=9+2*n:s=9+2*n,scale" -pix_fmt yuva420p10le
+
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT HUESATURATION) += $(addprefix fate-filter-huesaturation-, lightness-rgba64le selected-rgb24)
+fate-filter-huesaturation-lightness-rgba64le: CMD = framecrc -lavfi "$(call FATE_TSRC2,rgba64),huesaturation=hue=30:colors=r+y+g:lightness=1:saturation=0.25,scale" -pix_fmt rgba64le
+fate-filter-huesaturation-selected-rgb24: CMD = framecrc -lavfi "$(call FATE_TSRC2,rgb24),huesaturation=hue=30:colors=c+b+m:saturation=0.25"
+
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT HYSTERESIS HFLIP) += fate-filter-hysteresis-planes
+fate-filter-hysteresis-planes: SRC = $(call FATE_TSRC2,yuv420p)
+fate-filter-hysteresis-planes: CMD = framecrc -lavfi "$(SRC)[a];$(SRC),hflip[b];[a][b]hysteresis=threshold=96:planes=1"
+
 FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FPS DECIMATE) += fate-filter-decimate
 fate-filter-decimate: CMD = framecrc -lavfi testsrc2=r=24:d=10,fps=60,decimate=5,decimate=4,decimate=3 -pix_fmt yuv420p
+
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FORMAT FPS NEGATE DECIMATE) += fate-filter-decimate-ppsrc-fps
+fate-filter-decimate-ppsrc-fps: CMD = framecrc -lavfi "testsrc2=s=160x120:r=10:d=0.3,format=yuv420p,fps=30[a];testsrc2=s=160x120:r=30:d=0.3,format=yuv420p,negate[b];[a][b]decimate=cycle=3:ppsrc=1"
+
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FORMAT NEGATE DECIMATE) += fate-filter-decimate-ppsrc-short
+fate-filter-decimate-ppsrc-short: CMD = framecrc -lavfi "testsrc2=s=160x120:r=30:d=0.5,format=yuv420p[a];testsrc2=s=160x120:r=30:d=0.3,format=yuv420p,negate[b];[a][b]decimate=cycle=3:ppsrc=1"
 
 FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FORMAT VIGNETTE) += fate-filter-vignette-backward-yuv444p fate-filter-vignette-backward-rgb24
 fate-filter-vignette-backward-%: CMD = framecrc -lavfi testsrc2=s=64x64:r=1:d=1,format=$(@:fate-filter-vignette-backward-%=%),vignette=a=0:x0=0:y0=0:mode=backward -pix_fmt $(@:fate-filter-vignette-backward-%=%)
