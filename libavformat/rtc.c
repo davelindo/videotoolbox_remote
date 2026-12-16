@@ -152,7 +152,7 @@ static av_cold int dtls_initialize(RTCContext *rtc)
     ret = av_dict_set(&opts, "peer_fp", rtc->remote_fingerprint, 0);
     if (ret < 0)
         goto end;
-    ret = ffurl_open_whitelist(&rtc->dtls_uc, buf, AVIO_FLAG_READ_WRITE, &rtc->ctx->interrupt_callback,
+    ret = ffurl_open_whitelist(&rtc->dtls_uc, buf, AVIO_FLAG_READ_WRITE | AVIO_FLAG_NONBLOCK, &rtc->ctx->interrupt_callback,
         &opts, rtc->ctx->protocol_whitelist, rtc->ctx->protocol_blacklist, NULL);
     if (ret < 0) {
         av_log(rtc->ctx, AV_LOG_ERROR, "Failed to open DTLS url:%s\n", buf);
@@ -665,7 +665,7 @@ int ff_rtc_media_is_rtcp(const uint8_t *b, int size)
  * This function handles incoming binding request messages by responding to them.
  * If the message is not a binding request, it will be ignored.
  */
-static int ice_handle_binding_request(RTCContext *rtc, char *buf, int buf_size)
+static int ice_handle_binding_request(RTCContext *rtc, uint8_t *buf, int buf_size)
 {
     int ret = 0, size;
     char tid[12];

@@ -2126,6 +2126,7 @@ static int update_frag_index(MOVContext *c, int64_t offset)
     item->current = 0;
     item->nb_stream_info = c->fc->nb_streams;
     item->moof_offset = offset;
+    item->moof_end = 0;
     item->stream_info = frag_stream_info;
     c->frag_index.nb_items++;
 
@@ -2151,6 +2152,8 @@ static int mov_read_moof(MOVContext *c, AVIOContext *pb, MOVAtom atom)
 {
     // Set by mov_read_tfhd(). mov_read_trun() will reject files missing tfhd.
     c->fragment.found_tfhd = 0;
+    c->fragment.implicit_offset = c->fragment.moof_offset;
+    av_log(c->fc, AV_LOG_TRACE, "moof offset %"PRIx64"\n", c->fragment.moof_offset);
 
     if (!c->has_looked_for_mfra && c->use_mfra_for > 0) {
         c->has_looked_for_mfra = 1;
@@ -2167,9 +2170,15 @@ static int mov_read_moof(MOVContext *c, AVIOContext *pb, MOVAtom atom)
                     "seekable, can not look for mfra\n");
         }
     }
-    c->fragment.moof_offset = c->fragment.implicit_offset = avio_tell(pb) - 8;
-    av_log(c->fc, AV_LOG_TRACE, "moof offset %"PRIx64"\n", c->fragment.moof_offset);
     c->frag_index.current = update_frag_index(c, c->fragment.moof_offset);
+    if (c->frag_index.current >= 0) {
+        MOVFragmentIndexItem *item = &c->frag_index.item[c->frag_index.current];
+        // Its samples are already in the index.
+        if (item->headers_read)
+            return 0;
+        item->moof_end     = av_sat_add64(avio_tell(pb), atom.size);
+        item->headers_read = 1;
+    }
     return mov_read_default(c, pb, atom);
 }
 
@@ -6950,6 +6959,20 @@ static int mov_read_tfdt(MOVContext *c, AVIOContext *pb, MOVAtom atom)
     return 0;
 }
 
+/**
+ * Return the end time of the fragment of the track that precedes the current
+ * one in the file, or AV_NOPTS_VALUE when it has not been read.
+ */
+static int64_t frag_prev_end(MOVFragmentIndex *frag_index, int track_id)
+{
+    for (int i = frag_index->current - 1; i >= 0 && frag_index->item[i].headers_read; i--) {
+        MOVFragmentStreamInfo *info = get_frag_stream_info(frag_index, i, track_id);
+        if (info && info->index_base >= 0)
+            return info->next_trun_dts;
+    }
+    return AV_NOPTS_VALUE;
+}
+
 static int mov_read_trun(MOVContext *c, AVIOContext *pb, MOVAtom atom)
 {
     MOVFragment *frag = &c->fragment;
@@ -6958,7 +6981,7 @@ static int mov_read_trun(MOVContext *c, AVIOContext *pb, MOVAtom atom)
     MOVStreamContext *sc;
     MOVTimeToSample *tts_data;
     uint64_t offset;
-    int64_t dts, pts = AV_NOPTS_VALUE;
+    int64_t dts, pts = AV_NOPTS_VALUE, prev_end;
     int data_offset = 0;
     unsigned entries, first_sample_flags = frag->flags;
     int flags, distance, i;
@@ -7048,20 +7071,24 @@ static int mov_read_trun(MOVContext *c, AVIOContext *pb, MOVAtom atom)
 
     frag_stream_info = get_current_frag_stream_info(&c->frag_index);
     if (frag_stream_info) {
+        int has_tfdt = frag_stream_info->tfdt_dts != AV_NOPTS_VALUE;
+        // The tfdt is the decode time of the fragment. The time of a tfra
+        // entry is a presentation time, which is only needed to place the
+        // fragments that have no tfdt.
+        int use_tfra = frag_stream_info->first_tfra_pts != AV_NOPTS_VALUE &&
+                       !(has_tfdt && c->use_tfdt);
+
         if (frag_stream_info->next_trun_dts != AV_NOPTS_VALUE) {
             dts = av_sat_sub64(frag_stream_info->next_trun_dts, sc->time_offset);
-        } else if (frag_stream_info->first_tfra_pts != AV_NOPTS_VALUE &&
-            c->use_mfra_for == FF_MOV_FLAG_MFRA_PTS) {
+        } else if (use_tfra && c->use_mfra_for == FF_MOV_FLAG_MFRA_PTS) {
             pts = frag_stream_info->first_tfra_pts;
             av_log(c->fc, AV_LOG_DEBUG, "found mfra time %"PRId64
                     ", using it for pts\n", pts);
-        } else if (frag_stream_info->first_tfra_pts != AV_NOPTS_VALUE &&
-            c->use_mfra_for == FF_MOV_FLAG_MFRA_DTS) {
+        } else if (use_tfra && c->use_mfra_for == FF_MOV_FLAG_MFRA_DTS) {
             dts = frag_stream_info->first_tfra_pts;
             av_log(c->fc, AV_LOG_DEBUG, "found mfra time %"PRId64
-                    ", using it for dts\n", pts);
+                    ", using it for dts\n", dts);
         } else {
-            int has_tfdt = frag_stream_info->tfdt_dts != AV_NOPTS_VALUE;
             int has_sidx = frag_stream_info->sidx_pts != AV_NOPTS_VALUE;
             int fallback_tfdt = !c->use_tfdt && !has_sidx && has_tfdt;
             int fallback_sidx =  c->use_tfdt && !has_tfdt && has_sidx;
@@ -7083,6 +7110,14 @@ static int mov_read_trun(MOVContext *c, AVIOContext *pb, MOVAtom atom)
                 dts = frag_stream_info->sidx_pts;
                 av_log(c->fc, AV_LOG_DEBUG, "found sidx time %"PRId64
                         ", using it for dts\n", frag_stream_info->sidx_pts);
+            } else if (frag_stream_info->index_base < 0 &&
+                       (prev_end = frag_prev_end(&c->frag_index, frag->track_id)) != AV_NOPTS_VALUE) {
+                // The first run of the track in this moof follows the
+                // fragment before it in the file, which may not be the last
+                // one read.
+                dts = av_sat_sub64(prev_end, sc->time_offset);
+                av_log(c->fc, AV_LOG_DEBUG, "found previous fragment end time %"PRId64
+                        ", using it for dts\n", dts);
             } else {
                 dts = av_sat_sub64(sc->track_end, sc->time_offset);
                 av_log(c->fc, AV_LOG_DEBUG, "found track end time %"PRId64
@@ -7202,12 +7237,7 @@ static int mov_read_trun(MOVContext *c, AVIOContext *pb, MOVAtom atom)
 
         mov_update_dts_shift(sc, ctts_duration, c->fc);
         if (pts != AV_NOPTS_VALUE) {
-            dts = av_sat_sub64(pts, sc->dts_shift);
-            if (flags & MOV_TRUN_SAMPLE_CTS) {
-                dts = av_sat_sub64(dts, ctts_duration);
-            } else {
-                dts = av_sat_sub64(dts, sc->time_offset);
-            }
+            dts = av_sat_sub64(pts, (int)ctts_duration);
             av_log(c->fc, AV_LOG_DEBUG,
                    "pts %"PRId64" calculated dts %"PRId64
                    " sc->dts_shift %d ctts.duration %d"
@@ -11515,6 +11545,7 @@ static int mov_read_default(MOVContext *c, AVIOContext *pb, MOVAtom atom)
         atom.size = INT64_MAX;
     while (total_size <= atom.size - 8) {
         int (*parse)(MOVContext*, AVIOContext*, MOVAtom) = NULL;
+        int header_size = 8;
         a.size = avio_rb32(pb);
         a.type = avio_rl32(pb);
         if (avio_feof(pb))
@@ -11549,6 +11580,7 @@ static int mov_read_default(MOVContext *c, AVIOContext *pb, MOVAtom atom)
         if (a.size == 1 && total_size + 8 <= atom.size) { /* 64 bit extended size */
             a.size = avio_rb64(pb) - 8;
             total_size += 8;
+            header_size += 8;
         }
         av_log(c->fc, AV_LOG_TRACE, "type:'%s' parent:'%s' sz: %"PRId64" %"PRId64" %"PRId64"\n",
                av_fourcc2str(a.type), av_fourcc2str(atom.type), a.size, total_size, atom.size);
@@ -11587,12 +11619,17 @@ static int mov_read_default(MOVContext *c, AVIOContext *pb, MOVAtom atom)
         } else {
             int64_t start_pos = avio_tell(pb);
             int64_t left;
-            int err = parse(c, pb, a);
+            int err;
+
+            if (parse == mov_read_moof)
+                c->fragment.moof_offset = start_pos - header_size;
+            err = parse(c, pb, a);
             if (err < 0) {
                 c->atom_depth --;
                 return err;
             }
-            if (c->found_moov && c->found_mdat && a.size <= INT64_MAX - start_pos &&
+            if (atom.type == MKTAG('r','o','o','t') &&
+                c->found_moov && c->found_mdat && a.size <= INT64_MAX - start_pos &&
                 ((!(pb->seekable & AVIO_SEEKABLE_NORMAL) || c->fc->flags & AVFMT_FLAG_IGNIDX || c->frag_index.complete) ||
                  start_pos + a.size == avio_size(pb))) {
                 if (!(pb->seekable & AVIO_SEEKABLE_NORMAL) || c->fc->flags & AVFMT_FLAG_IGNIDX || c->frag_index.complete)
@@ -12086,12 +12123,19 @@ static void export_orphan_timecode(AVFormatContext *s)
     }
 }
 
-static int read_tfra(MOVContext *mov, AVIOContext *f)
+typedef struct MOVTfraEntry {
+    unsigned track_id;
+    int64_t  time;
+    int64_t  offset;
+} MOVTfraEntry;
+
+static int read_tfra(MOVContext *mov, AVIOContext *f,
+                     MOVTfraEntry **entries, int *nb_entries)
 {
     int version, fieldlength, i, j;
     int64_t pos = avio_tell(f);
     uint32_t size = avio_rb32(f);
-    unsigned track_id, item_count;
+    unsigned track_id, item_count, entry_size;
 
     if (avio_rb32(f) != MKBETAG('t', 'f', 'r', 'a')) {
         return 1;
@@ -12109,10 +12153,16 @@ static int read_tfra(MOVContext *mov, AVIOContext *f)
     track_id = avio_rb32(f);
     fieldlength = avio_rb32(f);
     item_count = avio_rb32(f);
+    entry_size = (version == 1 ? 16 : 8) + 3 + ((fieldlength >> 4) & 3) +
+                 ((fieldlength >> 2) & 3) + (fieldlength & 3);
+    if (item_count > (size - 24) / entry_size) {
+        av_log(mov->fc, AV_LOG_ERROR, "tfra entry count %u does not fit in "
+               "a box of size %"PRIu32"\n", item_count, size);
+        return AVERROR_INVALIDDATA;
+    }
     for (i = 0; i < item_count; i++) {
         int64_t time, offset;
-        int index;
-        MOVFragmentStreamInfo * frag_stream_info;
+        MOVTfraEntry *entry;
 
         if (avio_feof(f)) {
             return AVERROR_INVALIDDATA;
@@ -12126,14 +12176,13 @@ static int read_tfra(MOVContext *mov, AVIOContext *f)
             offset = avio_rb32(f);
         }
 
-        // The first sample of each stream in a fragment is always a random
-        // access sample.  So it's entry in the tfra can be used as the
-        // initial PTS of the fragment.
-        index = update_frag_index(mov, offset);
-        frag_stream_info = get_frag_stream_info(&mov->frag_index, index, track_id);
-        if (frag_stream_info &&
-            frag_stream_info->first_tfra_pts == AV_NOPTS_VALUE)
-            frag_stream_info->first_tfra_pts = time;
+        entry = av_dynarray2_add((void **)entries, nb_entries,
+                                 sizeof(**entries), NULL);
+        if (!entry)
+            return AVERROR(ENOMEM);
+        entry->track_id = track_id;
+        entry->time     = time;
+        entry->offset   = offset;
 
         for (j = 0; j < ((fieldlength >> 4) & 3) + 1; j++)
             avio_r8(f);
@@ -12147,11 +12196,23 @@ static int read_tfra(MOVContext *mov, AVIOContext *f)
     return 0;
 }
 
+/**
+ * Read the mfra at the end of the file into the fragment index.
+ *
+ * The index is then marked complete: the fragments are no longer looked for
+ * when the file is opened, and are read when they are needed, including the
+ * ones that the mfra does not list. The mfra is ignored instead if it can
+ * not describe the fragments of this file.
+ */
 static int mov_read_mfra(MOVContext *c, AVIOContext *f)
 {
+    int64_t first_moof = c->fragment.moof_offset;
     int64_t stream_size = avio_size(f);
     int64_t original_pos = avio_tell(f);
     int64_t seek_ret;
+    int64_t min_offset = INT64_MAX;
+    MOVTfraEntry *entries = NULL;
+    int nb_entries = 0;
     int ret = -1;
     if ((seek_ret = avio_seek(f, stream_size - 4, SEEK_SET)) < 0) {
         ret = seek_ret;
@@ -12177,13 +12238,43 @@ static int mov_read_mfra(MOVContext *c, AVIOContext *f)
     }
     av_log(c->fc, AV_LOG_VERBOSE, "stream has mfra\n");
     do {
-        ret = read_tfra(c, f);
-        if (ret < 0)
-            goto fail;
+        ret = read_tfra(c, f, &entries, &nb_entries);
     } while (!ret);
+
+    // An mfra without entries gives no hints: walk the fragments.
+    if (ret >= 0 && !nb_entries)
+        goto fail;
+    // No offset can lie past the fragments, and the smallest one has to be
+    // the first moof, the only fragment whose position is known.
+    for (int i = 0; ret >= 0 && i < nb_entries; i++) {
+        if (entries[i].offset >= stream_size - c->mfra_size)
+            ret = AVERROR_INVALIDDATA;
+        min_offset = FFMIN(min_offset, entries[i].offset);
+    }
+    if (ret >= 0 && min_offset != first_moof)
+        ret = AVERROR_INVALIDDATA;
+    if (ret < 0) {
+        if (ret == AVERROR_INVALIDDATA)
+            av_log(c->fc, AV_LOG_WARNING, "mfra does not match the "
+                   "fragments or does not list the first one, ignoring it\n");
+        goto fail;
+    }
+
+    for (int i = 0; i < nb_entries; i++) {
+        // The first sample of each stream in a fragment is always a random
+        // access sample.  So it's entry in the tfra can be used as the
+        // initial PTS of the fragment.
+        int index = update_frag_index(c, entries[i].offset);
+        MOVFragmentStreamInfo *frag_stream_info =
+            get_frag_stream_info(&c->frag_index, index, entries[i].track_id);
+        if (frag_stream_info &&
+            frag_stream_info->first_tfra_pts == AV_NOPTS_VALUE)
+            frag_stream_info->first_tfra_pts = entries[i].time;
+    }
     ret = 0;
     c->frag_index.complete = 1;
 fail:
+    av_free(entries);
     seek_ret = avio_seek(f, original_pos, SEEK_SET);
     if (seek_ret < 0) {
         av_log(c->fc, AV_LOG_ERROR,
@@ -13878,6 +13969,20 @@ static int should_retry(AVIOContext *pb, int error_code) {
     return 1;
 }
 
+/**
+ * Set the root atom to read after the fragment at index, whose headers have
+ * been read: the box after its moof, as an index read from an mfra may not
+ * list every fragment, or the next fragment of the index when the item was
+ * not parsed as a moof.
+ */
+static void mov_set_next_root_atom(MOVContext *mov, int index)
+{
+    if (mov->frag_index.item[index].moof_end)
+        mov->next_root_atom = mov->frag_index.item[index].moof_end;
+    else if (index + 1 < mov->frag_index.nb_items)
+        mov->next_root_atom = mov->frag_index.item[index + 1].moof_offset;
+}
+
 static int mov_switch_root(AVFormatContext *s, int64_t target, int index)
 {
     int ret;
@@ -13895,11 +14000,12 @@ static int mov_switch_root(AVFormatContext *s, int64_t target, int index)
         index = search_frag_moof_offset(&mov->frag_index, target);
     if (index >= 0 && index < mov->frag_index.nb_items &&
         mov->frag_index.item[index].moof_offset == target) {
+        if (mov->frag_index.item[index].headers_read) {
+            mov_set_next_root_atom(mov, index);
+            return 0;
+        }
         if (index + 1 < mov->frag_index.nb_items)
             mov->next_root_atom = mov->frag_index.item[index + 1].moof_offset;
-        if (mov->frag_index.item[index].headers_read)
-            return 0;
-        mov->frag_index.item[index].headers_read = 1;
     }
 
     mov->found_mdat = 0;
@@ -14321,8 +14427,7 @@ static int mov_seek_fragment(AVFormatContext *s, AVStream *st, int64_t timestamp
         index = 0;
     if (!mov->frag_index.item[index].headers_read)
         return mov_switch_root(s, -1, index);
-    if (index + 1 < mov->frag_index.nb_items)
-        mov->next_root_atom = mov->frag_index.item[index + 1].moof_offset;
+    mov_set_next_root_atom(mov, index);
 
     return 0;
 }
@@ -14761,7 +14866,7 @@ static const AVOption mov_options[] = {
     {"ignore_chapters", "", OFFSET(ignore_chapters), AV_OPT_TYPE_BOOL, {.i64 = 0},
         0, 1, FLAGS},
     {"use_mfra_for",
-        "use mfra for fragment timestamps",
+        "use mfra as the fragment index and for fragment timestamps",
         OFFSET(use_mfra_for), AV_OPT_TYPE_INT, {.i64 = FF_MOV_FLAG_MFRA_AUTO},
         -1, FF_MOV_FLAG_MFRA_PTS, FLAGS,
         .unit = "use_mfra_for"},
