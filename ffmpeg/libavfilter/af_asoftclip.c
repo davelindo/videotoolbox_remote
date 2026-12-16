@@ -390,7 +390,7 @@ static int config_input(AVFilterLink *inlink)
         return AVERROR(ENOMEM);
 
     for (int i = 0; i < MAX_OVERSAMPLE; i++) {
-        get_lowpass(&s->lowpass[i], inlink->sample_rate / 2, inlink->sample_rate * (i + 1));
+        get_lowpass(&s->lowpass[i], inlink->sample_rate / 2, (double)inlink->sample_rate * (i + 1));
     }
 
     return 0;
@@ -431,7 +431,8 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
     if (av_frame_is_writable(in) && s->oversample == 1) {
         out = in;
     } else {
-        out = ff_get_audio_buffer(outlink, in->nb_samples * s->oversample);
+        out = in->nb_samples > INT_MAX / s->oversample ? NULL :
+              ff_get_audio_buffer(outlink, in->nb_samples * s->oversample);
         if (!out) {
             av_frame_free(&in);
             return AVERROR(ENOMEM);

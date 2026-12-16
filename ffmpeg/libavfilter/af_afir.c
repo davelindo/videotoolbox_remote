@@ -208,6 +208,8 @@ static int init_segment(AVFilterContext *ctx, AudioFIRSegment *seg, int selir,
     seg->part_size     = part_size;
     seg->coeff_size    = FFALIGN(seg->part_size + 1, cpu_align);
     seg->block_size    = FFMAX(seg->coeff_size * 2, FFALIGN(seg->fft_length, cpu_align));
+    if (nb_partitions > INT_MAX / seg->block_size)
+        return AVERROR(ENOMEM);
     seg->nb_partitions = nb_partitions;
     seg->input_size    = offset + s->min_part_size;
     seg->input_offset  = offset;
@@ -460,11 +462,13 @@ static int check_ir(AVFilterLink *link, int selir)
     int nb_taps, max_nb_taps;
 
     nb_taps = ff_inlink_queued_samples(link);
-    max_nb_taps = s->max_ir_len * ctx->outputs[0]->sample_rate;
+    max_nb_taps = av_clipd(s->max_ir_len * ctx->outputs[0]->sample_rate, 0, INT_MAX);
     if (nb_taps > max_nb_taps) {
         av_log(ctx, AV_LOG_ERROR, "Too big number of coefficients: %d > %d.\n", nb_taps, max_nb_taps);
         return AVERROR(EINVAL);
     }
+    if (nb_taps && av_samples_get_buffer_size(NULL, link->ch_layout.nb_channels, nb_taps, link->format, 0) < 0)
+        return AVERROR(ENOMEM);
 
     if (ff_inlink_check_available_samples(link, nb_taps + 1) == 1)
         s->eof_coeffs[selir] = 1;

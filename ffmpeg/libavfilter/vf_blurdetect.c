@@ -30,6 +30,7 @@
  * @author Thilo Borgmann <thilo.borgmann _at_ mail.de>
  */
 
+#include "libavutil/imgutils.h"
 #include "libavutil/mem.h"
 #include "libavutil/opt.h"
 #include "libavutil/pixdesc.h"
@@ -97,8 +98,13 @@ static int blurdetect_config_input(AVFilterLink *inlink)
 {
     AVFilterContext *ctx = inlink->dst;
     BLRContext      *s   = ctx->priv;
-    const int bufsize    = inlink->w * inlink->h;
     const AVPixFmtDescriptor *pix_desc;
+    int bufsize;
+    int ret = av_image_check_size2(inlink->w, inlink->h, INT64_MAX, inlink->format, 0, ctx);
+
+    if (ret < 0)
+        return ret;
+    bufsize = inlink->w * inlink->h;
 
     pix_desc = av_pix_fmt_desc_get(inlink->format);
     s->hsub = pix_desc->log2_chroma_w;
@@ -114,7 +120,10 @@ static int blurdetect_config_input(AVFilterLink *inlink)
     s->filterbuf  = av_malloc(bufsize);
     s->gradients  = av_calloc(bufsize, sizeof(*s->gradients));
     s->directions = av_malloc(bufsize);
-    s->blks       = av_calloc((inlink->w / s->block_width) * (inlink->h / s->block_height),
+    s->blks       = av_calloc(FFMAX(inlink->w / s->block_width,
+                                    AV_CEIL_RSHIFT(inlink->w, s->hsub) / AV_CEIL_RSHIFT(s->block_width, s->hsub)) *
+                              FFMAX(inlink->h / s->block_height,
+                                    AV_CEIL_RSHIFT(inlink->h, s->vsub) / AV_CEIL_RSHIFT(s->block_height, s->vsub)),
                               sizeof(*s->blks));
 
     if (!s->tmpbuf || !s->filterbuf || !s->gradients || !s->directions || !s->blks)
@@ -200,7 +209,6 @@ static float calculate_blur(BLRContext *s, int w, int h, int hsub, int vsub,
     int blkcnt = 0;
 
     float *blks = s->blks;
-    float block_pool_threshold = s->block_pct / 100.0;
 
     int block_width  = AV_CEIL_RSHIFT(s->block_width,  hsub);
     int block_height = AV_CEIL_RSHIFT(s->block_height, vsub);
@@ -237,7 +245,7 @@ static float calculate_blur(BLRContext *s, int w, int h, int hsub, int vsub,
 
     // simple block pooling by sorting and keeping the sharper blocks
     AV_QSORT(blks, blkcnt, float, comp);
-    blkcnt = ceil(blkcnt * block_pool_threshold);
+    blkcnt = (blkcnt * (int64_t)s->block_pct + 99) / 100;
     for (int i = 0; i < blkcnt; i++) {
         total_width += blks[i];
     }

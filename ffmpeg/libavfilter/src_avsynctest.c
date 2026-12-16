@@ -136,6 +136,12 @@ static av_cold int aconfig_props(AVFilterLink *outlink)
     outlink->sample_rate = s->sample_rate;
     outlink->time_base = (AVRational){1, s->sample_rate};
 
+    if (av_rescale_rnd(s->sample_rate, s->frame_rate.den, s->frame_rate.num, AV_ROUND_UP) > INT_MAX) {
+        av_log(ctx, AV_LOG_ERROR, "Frame rate %d/%d is too low for the sample rate of %d.\n",
+               s->frame_rate.num, s->frame_rate.den, s->sample_rate);
+        return AVERROR(EINVAL);
+    }
+
     s->beep_duration = av_rescale(s->sample_rate, s->frame_rate.den, s->frame_rate.num);
     s->duration = av_rescale(s->duration, s->sample_rate, AV_TIME_BASE);
 
@@ -148,6 +154,11 @@ static av_cold int config_props(AVFilterLink *outlink)
     AVFilterContext *ctx = outlink->src;
     AVSyncTestContext *s = ctx->priv;
     int ret;
+
+    if (s->w < 2 || s->h < 4) {
+        av_log(ctx, AV_LOG_ERROR, "Size %dx%d is too small.\n", s->w, s->h);
+        return AVERROR(EINVAL);
+    }
 
     outlink->w = s->w;
     outlink->h = s->h;
@@ -279,9 +290,9 @@ static int video_frame(AVFilterLink *outlink)
     AVSyncTestContext *s = ctx->priv;
     const int w = outlink->w;
     const int h = outlink->h;
-    const int step = av_rescale_rnd(w, s->delay_range.den, s->delay_range.num, AV_ROUND_DOWN);
+    const int step = av_rescale_rnd(w, FFMIN(s->delay_range.den, s->delay_range.num), s->delay_range.num, AV_ROUND_DOWN);
     char text[128];
-    int new_offset;
+    int new_offset, marker_x;
     int64_t delta, temp, intpart;
     AVFrame *out;
 
@@ -327,9 +338,10 @@ static int video_frame(AVFilterLink *outlink)
     intpart = temp - av_rescale_rnd(intpart, outlink->time_base.den, outlink->time_base.num, AV_ROUND_NEAR_INF);
 
     new_offset = offset(w, 1, 2);
+    marker_x = av_clip(new_offset + step * intpart, 0, w - 2);
     ff_fill_rectangle(&s->draw, &s->fg, out->data, out->linesize,
-                      av_clip(new_offset + step * intpart, 0, w - 2),
-                      offset(h, 141, 200), offset(step, 2, 3), offset(h, 1, 25));
+                      marker_x, offset(h, 141, 200),
+                      FFMIN(offset(step, 2, 3), w - marker_x), offset(h, 1, 25));
 
     if (intpart == 0 && s->prev_intpart != intpart) {
         if (s->flash >= s->period) {

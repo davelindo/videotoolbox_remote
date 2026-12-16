@@ -92,6 +92,13 @@ FATE_FILTER_PALETTEUSE-$(call FILTERDEMDEC, PALETTEUSE SCALE, MATROSKA IMAGE2, H
 fate-filter-paletteuse: $(FATE_FILTER_PALETTEUSE-yes)
 FATE_FILTER_SAMPLES-yes += $(FATE_FILTER_PALETTEUSE-yes)
 
+FATE_MORPHO_WIDE := $(addprefix fate-filter-morpho-, erode-0 erode-320 dilate-0 dilate-320)
+FATE_FILTER-$(call FILTERFRAMECRC, MORPHO TESTSRC2 COLOR FORMAT PAD) += $(FATE_MORPHO_WIDE)
+$(FATE_MORPHO_WIDE): CMD = framecrc -lavfi "testsrc2=s=64x48:r=1:d=1,format=gray[m];color=white:s=320x5:r=1:d=1,format=gray,pad=640:5:$(word 5, $(subst -, ,$(@)))[s];[m][s]morpho=mode=$(word 4, $(subst -, ,$(@)))"
+
+FATE_FILTER-$(call FILTERFRAMECRC, HYSTERESIS TESTSRC2 FORMAT SPLIT SCALE NEGATE) += fate-filter-hysteresis-yuv444p10
+fate-filter-hysteresis-yuv444p10: CMD = framecrc -lavfi "testsrc2=s=64x48:r=5:d=1,format=yuv444p10le,scale,format=yuv444p10,split[base][alt];[base][alt]hysteresis=planes=1:threshold=512,negate,scale" -pix_fmt yuv444p10le
+
 FATE_FILTER-$(call FILTERFRAMECRC, LIFE, LAVFI_INDEV) += fate-filter-lavd-life
 fate-filter-lavd-life: CMD = framecrc -f lavfi -i life=s=40x40:r=5:seed=42:mold=64:ratio=0.1:death_color=red:life_color=green -t 2
 
@@ -256,12 +263,24 @@ FATE_FILTER_VSYNTH_PGMYUV-$(CONFIG_HISTOGRAM_FILTER) += fate-filter-histogram-le
 fate-filter-histogram-levels: CMD = framecrc -c:v pgmyuv -i $(SRC) -vf histogram -flags +bitexact -sws_flags +accurate_rnd+bitexact
 
 # The first key is missing from the 25th frame on. The colors read the same in
-# both byte orders. drawgraph keeps drawing into the frames it has output,
-# hence the copy.
+# both byte orders.
 FATE_FILTER_DRAWGRAPH_SRC = color=s=16x16:r=25:d=2,metadata=add:key=a:value=3:enable=not(floor(n/24)),metadata=add:key=b:value=7,metadata=add:key=c:value=12
 FATE_FILTER_DRAWGRAPH = drawgraph=m1=a:fg1=0xff0000ff:m2=b:fg2=0xff8080ff:m3=c:fg3=0xff4040ff:min=0:max=16:s=16x17:slide=replace
-FATE_FILTER-$(call FILTERFRAMECRC, COLOR METADATA DRAWGRAPH COPY) += $(addprefix fate-filter-drawgraph-, bar dot line)
-fate-filter-drawgraph-%: CMD = framecrc -lavfi "$(FATE_FILTER_DRAWGRAPH_SRC),$(FATE_FILTER_DRAWGRAPH):mode=$(word 4, $(subst -, ,$(@))),copy"
+FATE_FILTER-$(call FILTERFRAMECRC, COLOR METADATA DRAWGRAPH) += $(addprefix fate-filter-drawgraph-, bar dot line)
+fate-filter-drawgraph-%: CMD = framecrc -lavfi "$(FATE_FILTER_DRAWGRAPH_SRC),$(FATE_FILTER_DRAWGRAPH):mode=$(word 4, $(subst -, ,$(@)))"
+
+# reverse holds every frame until EOF, so drawing into an output frame shows
+# up in the checksums
+FATE_FILTER-$(call FILTERFRAMECRC, COLOR METADATA DRAWGRAPH REVERSE) += $(addprefix fate-filter-drawgraph-reverse-, frame replace scroll rscroll)
+fate-filter-drawgraph-reverse-%: CMD = framecrc -lavfi "color=s=8x8:r=5:d=1.2,metadata=add:key=a:value=1:enable=not(floor(n/3)),metadata=add:key=a:value=6,drawgraph=m1=a:fg1=0xff0000ff:min=0:max=8:s=4x8:slide=$(call FATE_TARGET_WORD,5),reverse"
+
+# none of the default foreground colors reads the same in both byte orders
+FATE_FILTER-$(call FILTERFRAMECRC, COLOR METADATA DRAWGRAPH) += fate-filter-drawgraph-colors
+fate-filter-drawgraph-colors: CMD = framecrc -lavfi "color=s=8x8:r=5:d=0.6,metadata=add:key=a:value=2,metadata=add:key=b:value=6,metadata=add:key=c:value=10,metadata=add:key=d:value=14,drawgraph=m1=a:m2=b:m3=c:m4=d:min=0:max=16:s=4x8:bg=0x204060:mode=bar"
+
+# each output frame carries only the side data and metadata of its input frame
+FATE_FILTER_FFPROBE-$(call ALLYES, FFPROBE LAVFI_INDEV WRAPPED_AVFRAME_DECODER COLOR_FILTER ADDROI_FILTER METADATA_FILTER DRAWGRAPH_FILTER) += fate-filter-drawgraph-props
+fate-filter-drawgraph-props: CMD = run ffprobe$(PROGSSUF)$(EXESUF) -of compact=p=0 -show_entries frame=pts:frame_tags:frame_side_data=side_data_type -bitexact -f lavfi "color=s=4x8:r=5:d=0.6,addroi=0:0:4:4:-1/5,metadata=add:key=a:value=3:enable=not(n),drawgraph=m1=a:s=4x8"
 
 FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FORMAT THISTOGRAM) += fate-filter-thistogram-scroll
 fate-filter-thistogram-scroll: CMD = framecrc -lavfi testsrc2=s=65x49:r=1:d=1,format=yuv420p,thistogram=display_mode=parade:components=7:slide=scroll -flags +bitexact
@@ -762,6 +781,12 @@ fate-filter-fade-in-yuv444p10le: CMD = framecrc -lavfi "$(call FATE_TSRC2,yuv444
 fate-filter-fade-alpha-yuva420p: CMD = framecrc -lavfi "$(call FATE_TSRC2,yuva420p,,1),fade=in:1:3:alpha=1"
 fate-filter-fade-alpha-yuva444p10le: CMD = framecrc -lavfi "$(call FATE_TSRC2,yuva444p10,,1),fade=in:1:3:alpha=1,scale" -pix_fmt yuva444p10le
 
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT FFTDNOIZ) += fate-filter-fftdnoiz fate-filter-fftdnoiz-slice fate-filter-fftdnoiz-planes
+fate-filter-fftdnoiz:       CMD = framecrc -filter_complex_threads 1 -lavfi "$(call FATE_TSRC2,yuv420p),fftdnoiz=sigma=20"
+fate-filter-fftdnoiz-slice: CMD = framecrc -filter_complex_threads 3 -lavfi "$(call FATE_TSRC2,yuv420p),fftdnoiz=sigma=20"
+fate-filter-fftdnoiz-slice: REF = $(SRC_PATH)/tests/ref/fate/filter-fftdnoiz
+fate-filter-fftdnoiz-planes: CMD = framecrc -filter_complex_threads 1 -lavfi "$(call FATE_TSRC2,yuv420p),fftdnoiz=sigma=20:planes=2"
+
 FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT FFTDNOIZ) += fate-filter-fftdnoiz-temporal
 fate-filter-fftdnoiz-temporal: CMD = framecrc -lavfi "$(call FATE_TSRC2,yuv420p,,0.6),fftdnoiz=sigma=20:prev=1:next=1:overlap=0.7:block=16"
 
@@ -833,6 +858,33 @@ FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT HYSTERESIS HFLIP) += fa
 fate-filter-hysteresis-planes: SRC = $(call FATE_TSRC2,yuv420p)
 fate-filter-hysteresis-planes: CMD = framecrc -lavfi "$(SRC)[a];$(SRC),hflip[b];[a][b]hysteresis=threshold=96:planes=1"
 
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT CROP LENSCORRECTION) += fate-filter-lenscorrection-nearest-yuv420p
+fate-filter-lenscorrection-nearest-yuv420p: CMD = framecrc -lavfi "$(call FATE_TSRC2,yuv420p),crop=61:47:0:0:exact=1,lenscorrection=cx=0.375:cy=0.625:k1=0.25:k2=0.125:fc=red"
+
+# full-range ramps tagged limited, so the selected planes come out clipped to the limited range
+FATE_FILTER-$(call FILTERFRAMECRC, NULLSRC FORMAT GEQ SETPARAMS LIMITER) += fate-filter-limiter-auto-yuva444p
+fate-filter-limiter-auto-yuva444p: CMD = framecrc -lavfi "nullsrc=s=261x9:r=1:d=1,format=yuva444p,geq=lum=mod(X+29*Y\,256):cb=255-mod(X+13*Y\,256):cr=mod(3*X+7*Y\,256):a=mod(X+101*Y\,256),setparams=range=limited,limiter=min=auto:max=auto"
+
+FATE_FILTER-$(call FILTERFRAMECRC, NULLSRC FORMAT GEQ SETPARAMS LIMITER SCALE) += fate-filter-limiter-auto-planes-yuv444p16le
+fate-filter-limiter-auto-planes-yuv444p16le: CMD = framecrc -lavfi "nullsrc=s=261x9:r=1:d=1,format=yuv444p16,geq=lum=mod(257*X+1009*Y\,65536):cb=mod(263*X+4099*Y\,65536):cr=65535-mod(251*X+2003*Y\,65536),setparams=range=limited,limiter=min=auto:max=auto:planes=5,scale" -pix_fmt yuv444p16le
+
+# red has every 8-bit code, green and blue are sub-ranges with other sums, so a swapped plane changes the crc
+LUT3D_RAMP = nullsrc=s=256x1:r=1:d=1,format=gbrp,geq=r=X:g=floor(X/2):b=255-floor(X/4)
+
+FATE_FILTER-$(call FILTERFRAMECRC, NULLSRC FORMAT GEQ SCALE LUT1D) += fate-filter-lut1d-cosine-rgb24
+fate-filter-lut1d-cosine-rgb24: CMD = framecrc -lavfi "$(LUT3D_RAMP),scale=flags=accurate_rnd+bitexact,format=rgb24,lut1d=interp=cosine"
+
+FATE_FILTER-$(call FILTERFRAMECRC, NULLSRC FORMAT GEQ LUT3D) += fate-filter-lut3d-nearest-gbrp
+fate-filter-lut3d-nearest-gbrp: CMD = framecrc -lavfi "$(LUT3D_RAMP),lut3d=interp=nearest"
+
+# the CLUT is a 4x4x4 negative and the codes are its entries, so the output is the negated input
+FATE_FILTER_HALDCLUT-$(call FILTERFRAMECRC, NULLSRC FORMAT GEQ SCALE HALDCLUT) += $(addprefix fate-filter-haldclut-, gbrp gbrp16le)
+fate-filter-haldclut-gbrp: STEP = 85
+fate-filter-haldclut-gbrp16le: STEP = 21845
+fate-filter-haldclut-%: FMT = $(@:fate-filter-haldclut-%=%)
+fate-filter-haldclut-%: CMD = framecrc -lavfi "nullsrc=s=4x4:r=1:d=1,format=$(call FATE_NE,$(FMT)),geq=r=$(STEP)*X:g=$(STEP)*gte(Y\,3):b=$(STEP)*gte(X+Y\,3)[a];nullsrc=s=8x8:r=1:d=1,format=$(call FATE_NE,$(FMT)),geq=r=$(STEP)*(3-mod(X\,4)):g=$(STEP)*(3-floor(X/4)-2*mod(Y\,2)):b=$(STEP)*(3-floor(Y/2))[b];[a][b]haldclut=interp=nearest,scale" -pix_fmt $(FMT)
+FATE_FILTER-yes += $(FATE_FILTER_HALDCLUT-yes)
+
 FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FPS DECIMATE) += fate-filter-decimate
 fate-filter-decimate: CMD = framecrc -lavfi testsrc2=r=24:d=10,fps=60,decimate=5,decimate=4,decimate=3 -pix_fmt yuv420p
 
@@ -851,6 +903,10 @@ fate-filter-vignette-backward-%: CMD = framecrc -lavfi testsrc2=s=64x64:r=1:d=1,
 FATE_FILTER-$(call FILTERFRAMECRC, AEVALSRC ARESAMPLE SHOWWAVES, LAVFI_INDEV WRAPPED_AVFRAME_DECODER) += fate-filter-showwaves-p2p-tall fate-filter-showwaves-cline-tall
 fate-filter-showwaves-p2p-tall:   CMD = framecrc -auto_conversion_filters -f lavfi -i "aevalsrc=-lt(mod(n\,96)\,48):s=48000:d=0.08,showwaves=s=8x32768:mode=p2p" -frames:v 2
 fate-filter-showwaves-cline-tall: CMD = framecrc -auto_conversion_filters -f lavfi -i "aevalsrc=-lt(mod(n\,96)\,48):s=48000:d=0.08,showwaves=s=64x16384:mode=cline" -frames:v 2
+
+# the volume colors and the opaque background differ in the two byte orders
+FATE_FILTER-$(call FILTERFRAMECRC, AEVALSRC ARESAMPLE SHOWVOLUME) += fate-filter-showvolume-h fate-filter-showvolume-v
+fate-filter-showvolume-%: CMD = framecrc -lavfi "aevalsrc=(3-floor(n/320))/8|(3-floor(n/320))/16:s=8000:d=0.12,aresample,showvolume=w=80:h=4:f=0:p=1:o=$(call FATE_TARGET_WORD,4)"
 
 FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FPS MPDECIMATE) += fate-filter-mpdecimate
 fate-filter-mpdecimate: CMD = framecrc -lavfi testsrc2=r=2:d=10,fps=3,mpdecimate -pix_fmt yuv420p
@@ -1426,6 +1482,12 @@ fate-filter-refcmp-blockdetect-yuv: CMD = cmp_metadata blockdetect yuv420p 0.015
 
 FATE_FILTER_CMP_METADATA-$(CONFIG_BLURDETECT_FILTER) += fate-filter-refcmp-blurdetect-yuv
 fate-filter-refcmp-blurdetect-yuv: CMD = cmp_metadata blurdetect yuv420p 0.015
+
+FATE_FILTER_CMP_METADATA-$(CONFIG_BLURDETECT_FILTER) += fate-filter-refcmp-blurdetect-blocks
+fate-filter-refcmp-blurdetect-blocks: CMD = cmp_metadata blurdetect=block_width=75:block_height=50:planes=7 yuv420p 0.015
+
+FATE_FILTER_CMP_METADATA-$(call ALLYES, BLURDETECT_FILTER CROP_FILTER) += fate-filter-refcmp-blurdetect-chroma-blocks
+fate-filter-refcmp-blurdetect-chroma-blocks: CMD = cmp_metadata crop=287:31:0:0:exact=1,blurdetect=block_width=32:block_height=32:planes=6 yuv420p 0.015
 
 FATE_FILTER_CMP_METADATA-$(CONFIG_SITI_FILTER) += fate-filter-refcmp-siti-yuv
 fate-filter-refcmp-siti-yuv: CMD = cmp_metadata siti yuv420p 0.015
