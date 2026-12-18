@@ -120,10 +120,8 @@ static int remap_opencl_load(AVFilterContext *avctx,
     return 0;
 
 fail:
-    if (ctx->command_queue)
-        clReleaseCommandQueue(ctx->command_queue);
-    if (ctx->kernel)
-        clReleaseKernel(ctx->kernel);
+    CL_RELEASE_QUEUE(ctx->command_queue);
+    CL_RELEASE_KERNEL(ctx->kernel);
     return err;
 }
 
@@ -177,8 +175,10 @@ static int remap_opencl_process_frame(FFFrameSync *fs)
 
         if (ctx->nb_planes == 1)
             cl_fill_color = ctx->cl_fill_color;
-        else
+        else {
             cl_fill_color.s[0] = ctx->cl_fill_color.s[plane];
+            cl_fill_color.s[1] = ctx->cl_fill_color.s[2];
+        }
 
         mem = (cl_mem)output->data[plane];
         CL_SET_KERNEL_ARG(ctx->kernel, kernel_arg, cl_mem, &mem);

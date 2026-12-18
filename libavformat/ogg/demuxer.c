@@ -460,6 +460,11 @@ static int ogg_read_page(AVFormatContext *s, int *sid, int probing)
     if (idx >= 0) {
         os = ogg->streams + idx;
 
+        if (!os->codec && !os->header) {
+            os->bufpos = os->pstart = os->psize = 0;
+            os->incomplete = 0;
+        }
+
         ret = buf_realloc(os, size);
         if (ret < 0)
             return ret;
@@ -817,6 +822,7 @@ static int ogg_read_header(AVFormatContext *s)
         if (ogg->streams[i].header < 0) {
             av_log(s, AV_LOG_ERROR, "Header parsing failed for stream %d\n", i);
             ogg->streams[i].codec = NULL;
+            ogg->streams[i].header = 0;
             av_freep(&ogg->streams[i].private);
         } else if (os->codec && os->nb_header < os->codec->nb_header) {
             av_log(s, AV_LOG_WARNING,

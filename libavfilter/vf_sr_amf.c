@@ -207,6 +207,8 @@ static int amf_filter_config_output(AVFilterLink *outlink)
     }
     AMF_ASSIGN_PROPERTY_BOOL(res, ctx->component, AMF_HQ_SCALER_FILL, ctx->fill);
     AMF_ASSIGN_PROPERTY_BOOL(res, ctx->component, AMF_HQ_SCALER_KEEP_ASPECT_RATIO, ctx->keep_ratio);
+    AMF_RETURN_IF_FALSE(avctx, res == AMF_OK || !ctx->keep_ratio, AVERROR_EXTERNAL,
+                        "Setting AMF_HQ_SCALER_KEEP_ASPECT_RATIO failed with error %d\n", res);
     // Setup default options to skip color conversion
     ctx->in_color_range = AMF_COLOR_RANGE_UNDEFINED;
     ctx->in_primaries = AMF_COLOR_PRIMARIES_UNDEFINED;
@@ -216,6 +218,9 @@ static int amf_filter_config_output(AVFilterLink *outlink)
     ctx->out_primaries = AMF_COLOR_PRIMARIES_UNDEFINED;
     ctx->out_trc = AMF_COLOR_TRANSFER_CHARACTERISTIC_UNDEFINED;
 
+    err = amf_check_input_size(avctx, in_format, inlink->w, inlink->h);
+    if (err < 0)
+        return err;
     res = ctx->component->pVtbl->Init(ctx->component, av_av_to_amf_format(in_format), inlink->w, inlink->h);
     AMF_RETURN_IF_FALSE(avctx, res == AMF_OK, AVERROR_UNKNOWN, "AMFHQScaler-Init() failed with error %d\n", res);
 

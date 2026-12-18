@@ -200,6 +200,7 @@ typedef struct DeshakeOpenCLContext {
     AVLFG alfg;
 
     // FIFO frame queue used to buffer future frames for processing
+    FFFrameQueueGlobal fq_global;
     FFFrameQueue fq;
     // Ringbuffers for frame positions
     AbsoluteFrameMotion abs_motion;
@@ -1118,7 +1119,6 @@ static int deshake_opencl_init(AVFilterContext *avctx)
     cl_int cle;
     int err;
     cl_ulong8 zeroed_ulong8;
-    FFFrameQueueGlobal fqg;
     cl_image_format grayscale_format;
     cl_image_desc grayscale_desc;
     cl_command_queue_properties queue_props;
@@ -1152,10 +1152,10 @@ static int deshake_opencl_init(AVFilterContext *avctx)
     av_assert0(hw_frames_ctx);
     av_assert0(desc);
 
-    ff_framequeue_global_init(&fqg);
-    ff_framequeue_init(&ctx->fq, &fqg);
+    ff_framequeue_global_init(&ctx->fq_global);
+    ff_framequeue_init(&ctx->fq, &ctx->fq_global);
     ctx->eof = 0;
-    ctx->smooth_window = (int)(av_q2d(inl->frame_rate) * ctx->smooth_window_multiplier);
+    ctx->smooth_window = av_clipd(av_q2d(inl->frame_rate) * ctx->smooth_window_multiplier, 2, INT_MAX);
     ctx->curr_frame = 0;
 
     memset(&zeroed_ulong8, 0, sizeof(cl_ulong8));
@@ -1386,7 +1386,7 @@ static int filter_frame(AVFilterLink *link, AVFrame *input_frame)
     float transform_crop_uv[9];
     float transform_debug_rgb[9];
     size_t global_work[2];
-    int64_t duration;
+    int64_t duration = 0;
     cl_mem src, transformed, dst;
     cl_mem transforms[AV_VIDEO_MAX_PLANES];
     CropInfo crops[AV_VIDEO_MAX_PLANES];
@@ -1415,7 +1415,7 @@ static int filter_frame(AVFilterLink *link, AVFrame *input_frame)
 
     if (input_frame->duration) {
         duration = input_frame->duration;
-    } else {
+    } else if (outl->frame_rate.num) {
         duration = av_rescale_q(1, av_inv_q(outl->frame_rate), outlink->time_base);
     }
     deshake_ctx->duration = input_frame->pts + duration;
@@ -1516,7 +1516,7 @@ static int filter_frame(AVFilterLink *link, AVFrame *input_frame)
         goto fail;
     }
 
-    transforms[0] = deshake_ctx->transform_y;
+    transforms[0] = transforms[3] = deshake_ctx->transform_y;
     transforms[1] = transforms[2] = deshake_ctx->transform_uv;
 
     for (int p = 0; p < AV_VIDEO_MAX_PLANES; p++) {
@@ -1617,7 +1617,7 @@ static int filter_frame(AVFilterLink *link, AVFrame *input_frame)
         );
         update_needed_crop(&deshake_ctx->crop_uv, transform_crop_uv, chroma_width, chroma_height);
 
-        crops[0] = deshake_ctx->crop_y;
+        crops[0] = crops[3] = deshake_ctx->crop_y;
         crops[1] = crops[2] = deshake_ctx->crop_uv;
 
         for (int p = 0; p < AV_VIDEO_MAX_PLANES; p++) {
@@ -2057,9 +2057,10 @@ static int activate(AVFilterContext *ctx)
     if (deshake_ctx->eof) {
         // Finish processing the rest of the frames in the queue.
         while(ff_framequeue_queued_frames(&deshake_ctx->fq) != 0) {
-            for (int i = 0; i < RingbufCount; i++) {
-                av_fifo_drain2(deshake_ctx->abs_motion.ringbuffers[i], 1);
-            }
+            if (deshake_ctx->curr_frame > deshake_ctx->smooth_window / 2)
+                for (int i = 0; i < RingbufCount; i++) {
+                    av_fifo_drain2(deshake_ctx->abs_motion.ringbuffers[i], 1);
+                }
 
             ret = filter_frame(inlink, ff_framequeue_take(&deshake_ctx->fq));
             if (ret < 0) {
