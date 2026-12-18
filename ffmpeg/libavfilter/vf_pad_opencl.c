@@ -131,10 +131,8 @@ static int pad_opencl_init(AVFilterContext *avctx, AVFrame *input_frame)
     return 0;
 
 fail:
-    if (ctx->command_queue)
-        clReleaseCommandQueue(ctx->command_queue);
-    if (ctx->kernel_pad)
-        clReleaseKernel(ctx->kernel_pad);
+    CL_RELEASE_QUEUE(ctx->command_queue);
+    CL_RELEASE_KERNEL(ctx->kernel_pad);
     return err;
 }
 
@@ -164,7 +162,7 @@ static int filter_frame(AVFilterLink *link, AVFrame *input_frame)
         goto fail;
     }
 
-    for (int p = 0; p < FF_ARRAY_ELEMS(output_frame->data); p++) {
+    for (int p = 0; p < AV_VIDEO_MAX_PLANES; p++) {
         cl_float4 pad_color_float;
         cl_int2 pad_pos;
 

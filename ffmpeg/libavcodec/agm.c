@@ -995,6 +995,8 @@ static int make_new_tree(const uint8_t *bitlens, uint32_t *codes)
     }
 
 next:
+    if (zlcount < 256)
+        return AVERROR_INVALIDDATA;
 
     get_tree_codes(codes, nodes, 256, 0, 0);
     return 0;
@@ -1089,7 +1091,7 @@ static int decode_frame(AVCodecContext *avctx, AVFrame *frame,
     GetByteContext *gbyte = &s->gbyte;
     int w, h, width, height, header;
     unsigned compressed_size;
-    long skip;
+    int64_t skip;
     int ret;
 
     if (!avpkt->size)
@@ -1239,6 +1241,7 @@ static av_cold int decode_init(AVCodecContext *avctx)
     }
 
     avctx->idct_algo = FF_IDCT_SIMPLE;
+    avctx->bits_per_raw_sample = 0;
     ff_idctdsp_init(&s->idsp, avctx);
     ff_permute_scantable(s->permutated_scantable, ff_zigzag_direct,
                          s->idsp.idct_permutation);

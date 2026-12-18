@@ -81,17 +81,15 @@ static int neighbor_opencl_init(AVFilterContext *avctx)
     return 0;
 
 fail:
-    if (ctx->command_queue)
-        clReleaseCommandQueue(ctx->command_queue);
-    if (ctx->kernel)
-        clReleaseKernel(ctx->kernel);
+    CL_RELEASE_QUEUE(ctx->command_queue);
+    CL_RELEASE_KERNEL(ctx->kernel);
     return err;
 }
 
 static int neighbor_opencl_make_filter_params(AVFilterContext *avctx)
 {
     NeighborOpenCLContext *ctx = avctx->priv;
-    cl_int matrix[9];
+    cl_int matrix[9] = { 0 };
     cl_mem buffer;
     cl_int cle;
     int i;
@@ -100,7 +98,6 @@ static int neighbor_opencl_make_filter_params(AVFilterContext *avctx)
         ctx->threshold[i] /= 255.0;
     }
 
-    matrix[4] = 0;
     for (i = 0; i < 8; i++) {
         if (ctx->coordinates & (1 << i)) {
             matrix[i > 3 ? i + 1: i] = 1;

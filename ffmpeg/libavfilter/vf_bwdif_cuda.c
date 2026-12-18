@@ -21,6 +21,7 @@
 #include "libavutil/avassert.h"
 #include "libavutil/hwcontext.h"
 #include "libavutil/hwcontext_cuda_internal.h"
+#include "libavutil/imgutils.h"
 #include "libavutil/cuda_check.h"
 
 #include "filters.h"
@@ -130,6 +131,7 @@ static int filter(AVFilterContext *ctx, AVFrame *dst,
     CudaFunctions *cu = s->hwctx->internal->cuda_dl;
     CUcontext dummy;
     int i, ret;
+    unsigned filtered_planes = 0;
 
     ret = CHECK_CU(cu->cuCtxPushCurrent(s->hwctx->cuda_ctx));
     if (ret < 0)
@@ -138,18 +140,25 @@ static int filter(AVFilterContext *ctx, AVFrame *dst,
     for (i = 0; i < y->csp->nb_components; i++) {
         CUfunction func;
         CUarray_format format;
-        int pixel_size, channels, clip_max;
+        int pixel_size, channels, clip_max, width;
         const AVComponentDescriptor *comp = &y->csp->comp[i];
+        int plane = comp->plane;
+        int is_chroma = plane == 1 || plane == 2;
 
-        if (comp->plane < i) {
+        if (filtered_planes & (1 << plane)) {
             // We process planes as a whole, so don't reprocess
             // them for additional components
             continue;
         }
+        filtered_planes |= 1 << plane;
+
+        width = av_image_get_linesize(av_pix_fmt_desc_get_id(y->csp),
+                                      dst->width, plane) / comp->step;
 
         pixel_size = (comp->depth + comp->shift) / 8;
-        channels = comp->step / pixel_size;
-        if (pixel_size > 2 || channels > 2) {
+        channels = pixel_size ? comp->step / pixel_size : 0;
+        if (pixel_size > 2 || channels > 2 ||
+            (y->csp->flags & AV_PIX_FMT_FLAG_BITSTREAM)) {
             av_log(ctx, AV_LOG_ERROR, "Unsupported pixel format: %s\n", y->csp->name);
             ret = AVERROR(EINVAL);
             goto exit;
@@ -175,17 +184,17 @@ static int filter(AVFilterContext *ctx, AVFrame *dst,
                "Deinterlacing plane %d: pixel_size: %d channels: %d\n",
                comp->plane, pixel_size, channels);
         ret = call_kernel(ctx, func,
-                          (CUdeviceptr)y->prev->data[i],
-                          (CUdeviceptr)y->cur->data[i],
-                          (CUdeviceptr)y->next->data[i],
+                          (CUdeviceptr)y->prev->data[plane],
+                          (CUdeviceptr)y->cur->data[plane],
+                          (CUdeviceptr)y->next->data[plane],
                           format, channels,
-                          AV_CEIL_RSHIFT(y->cur->width, i ? y->csp->log2_chroma_w : 0),
-                          AV_CEIL_RSHIFT(y->cur->height, i ? y->csp->log2_chroma_h : 0),
-                          y->cur->linesize[i],
-                          (CUdeviceptr)dst->data[i],
-                          AV_CEIL_RSHIFT(dst->width, i ? y->csp->log2_chroma_w : 0),
-                          AV_CEIL_RSHIFT(dst->height, i ? y->csp->log2_chroma_h : 0),
-                          dst->linesize[i] / comp->step,
+                          width,
+                          AV_CEIL_RSHIFT(y->cur->height, is_chroma ? y->csp->log2_chroma_h : 0),
+                          y->cur->linesize[plane],
+                          (CUdeviceptr)dst->data[plane],
+                          width,
+                          AV_CEIL_RSHIFT(dst->height, is_chroma ? y->csp->log2_chroma_h : 0),
+                          dst->linesize[plane] / comp->step,
                           parity, tff, clip_max);
         if (ret < 0)
             goto exit;

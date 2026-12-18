@@ -19,12 +19,12 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
-#include "libavutil/channel_layout.h"
 #include "libavutil/intreadwrite.h"
-#include "avformat.h"
-#include "demux.h"
-#include "internal.h"
-#include "id3v2.h"
+#include "libavformat/avformat.h"
+#include "libavformat/demux.h"
+#include "libavformat/dsf.h"
+#include "libavformat/internal.h"
+#include "libavformat/id3v2.h"
 
 typedef struct {
     uint64_t data_end;
@@ -38,17 +38,6 @@ static int dsf_probe(const AVProbeData *p)
         return 0;
     return AVPROBE_SCORE_MAX;
 }
-
-static const AVChannelLayout dsf_channel_layout[] = {
-    { .order = AV_CHANNEL_ORDER_UNSPEC },
-    AV_CHANNEL_LAYOUT_MONO,
-    AV_CHANNEL_LAYOUT_STEREO,
-    AV_CHANNEL_LAYOUT_SURROUND,
-    AV_CHANNEL_LAYOUT_QUAD,
-    AV_CHANNEL_LAYOUT_4POINT0,
-    AV_CHANNEL_LAYOUT_5POINT0_BACK,
-    AV_CHANNEL_LAYOUT_5POINT1_BACK,
-};
 
 static void read_id3(AVFormatContext *s, uint64_t id3pos)
 {
@@ -70,6 +59,7 @@ static int dsf_read_header(AVFormatContext *s)
     AVIOContext *pb = s->pb;
     AVStream *st;
     uint64_t id3pos;
+    int64_t filesize;
     unsigned int channel_type;
     int channels;
 
@@ -151,6 +141,14 @@ static int dsf_read_header(AVFormatContext *s)
         return AVERROR_INVALIDDATA;
     dsf->data_size = avio_rl64(pb) - 12;
     dsf->data_end += dsf->data_size + 12;
+
+    filesize = avio_size(pb);
+    if (dsf->data_size - dsf->audio_size < st->codecpar->block_align &&
+        (filesize < 0 || dsf->data_end <= filesize))
+        st->duration = dsf->audio_size / channels;
+    else
+        av_log(s, AV_LOG_WARNING, "Sample count does not match the file size, "
+               "estimating the duration\n");
 
     return 0;
 }
