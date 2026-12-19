@@ -311,7 +311,9 @@ function ff_sbr_hf_apply_noise_0_neon, export=1
         ldr             r12, [sp, #12]
         add             r3,  r3,  #1
         bfc             r3,  #9,  #23
-        sub             r12, r12, #1
+        subs            r12, r12, #1
+        blt             2f
+        beq             3f
 1:
         add             lr,  r4,  r3,  lsl #3
         vld2.32         {q0},     [r0,:64]
@@ -332,6 +334,7 @@ function ff_sbr_hf_apply_noise_0_neon, export=1
         subs            r12, r12, #2
         bgt             1b
         blt             2f
+3:
         add             lr,  r4,  r3,  lsl #3
         vld1.32         {d0},     [r0,:64]
         vld1.32         {d6},     [lr,:64]
@@ -359,7 +362,9 @@ function ff_sbr_hf_apply_noise_1_neon, export=1
         ldr             r12, [sp, #12]
         add             r3,  r3,  #1
         bfc             r3,  #9,  #23
-        sub             r12, r12, #1
+        subs            r12, r12, #1
+        blt             2f
+        beq             3f
 1:
         add             lr,  r4,  r3,  lsl #3
         vld2.32         {q0},     [r0,:64]
@@ -380,6 +385,7 @@ function ff_sbr_hf_apply_noise_1_neon, export=1
         subs            r12, r12, #2
         bgt             1b
         blt             2f
+3:
         add             lr,  r4,  r3,  lsl #3
         vld1.32         {d0},     [r0,:64]
         vld1.32         {d6},     [lr,:64]
@@ -389,7 +395,7 @@ function ff_sbr_hf_apply_noise_1_neon, export=1
         veor            d2,  d2,  d3
         vmov            d1,  d0
         vmla.f32        d0,  d6,  d18
-        vadd.f32        s3,  s3,  s5
+        vadd.f32        s3,  s3,  s4
         vbif            d0,  d1,  d4
         vst1.32         {d0},     [r0,:64]!
 2:

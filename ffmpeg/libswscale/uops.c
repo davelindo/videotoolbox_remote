@@ -308,13 +308,21 @@ static int translate_rw_op(SwsContext *ctx, SwsUOpList *ops, SwsUOpFlags flags,
         if (op->op == SWS_OP_WRITE || op->rw.frac || op->rw.mode != SWS_RW_PLANAR)
             return AVERROR(ENOTSUP);
         uop.par.filter.type = op->rw.filter.type;
-        uop.data.kernel = av_refstruct_ref(op->rw.filter.kernel);
         if (op->rw.filter.op == SWS_OP_FILTER_H) {
             uop.uop = SWS_UOP_READ_PLANAR_FH;
         } else if (check_filter_fma(ctx, flags, op)) {
             uop.uop = SWS_UOP_READ_PLANAR_FV_FMA;
         } else {
             uop.uop = SWS_UOP_READ_PLANAR_FV;
+        }
+
+        /* Skip generation of filter data if the caller doesn't need it,
+         * since this can be quite expensive */
+        if (!(flags & SWS_UOP_FLAG_NO_DATA)) {
+            int ret = ff_sws_filter_generate(ctx, op->rw.filter.kernel);
+            if (ret < 0)
+                return ret;
+            uop.data.kernel = av_refstruct_ref(op->rw.filter.kernel);
         }
     } else if (op->rw.mode == SWS_RW_PACKED && op->rw.elems > 1) {
         if (op->rw.frac)
@@ -479,6 +487,9 @@ static int translate_dither_op(SwsUOpList *ops, SwsUOpFlags flags, const SwsOp *
         uop.par.dither.y_offset[i] = off;
     }
 
+    if (flags & SWS_UOP_FLAG_NO_DATA)
+        return ff_sws_uop_list_append(ops, &uop);
+
     /* Allocate extra rows to allow over-reading for row offsets. Note that
      * y_offset is currently never larger than 5, so the extra space needed
      * for this over-allocation is bounded by 5 * size * sizeof(float),
@@ -631,7 +642,8 @@ static int translate_op(SwsContext *ctx, SwsUOpList *uops, SwsUOpFlags flags,
     case SWS_OP_LUT_3D:
         uop.uop = SWS_UOP_LUT_3D;
         uop.par.lut3d.dynamic = op->lut3d.dynamic;
-        uop.data.lut3d = av_refstruct_ref_c(op->lut3d.lut);
+        if (!(flags & SWS_UOP_FLAG_NO_DATA))
+            uop.data.lut3d = av_refstruct_ref_c(op->lut3d.lut);
         break;
     default:
         return AVERROR(ENOTSUP);
