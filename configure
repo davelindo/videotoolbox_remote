@@ -2714,13 +2714,16 @@ CONFIG_EXTRA="
     cbs_av1
     cbs_av1_lavf
     cbs_h264
+    cbs_h264_lavf
     cbs_h265
+    cbs_h265_lavf
     cbs_h266
     cbs_jpeg
     cbs_lcevc
     cbs_mpeg2
     cbs_vp8
     cbs_vp9
+    cbs_vp9_lavf
     celp_math
     d3d12_intra_refresh
     d3d12_motion_estimator
@@ -3970,7 +3973,7 @@ mlp_demuxer_select="mlp_parser"
 mmf_muxer_select="riffenc"
 mov_demuxer_select="iso_media riffdec"
 mov_demuxer_suggest="iamfdec zlib"
-mov_muxer_select="cbs_apv_lavf cbs_av1_lavf dvprofile iso_media iso_writer riffenc rtpenc_chain vp9_superframe_bsf aac_adtstoasc_bsf ac3_parser"
+mov_muxer_select="cbs_apv_lavf cbs_av1_lavf cbs_h264_lavf cbs_h265_lavf cbs_vp9_lavf dvprofile iso_media iso_writer riffenc rtpenc_chain vp9_superframe_bsf aac_adtstoasc_bsf ac3_parser"
 mov_muxer_suggest="iamfenc"
 mp3_demuxer_select="mpegaudio_parser"
 mp3_muxer_select="mpegaudioheader"
@@ -8206,6 +8209,11 @@ fi
 enable frame_thread_encoder
 
 enabled asm || { arch=c; disable $ARCH_LIST $ARCH_EXT_LIST; }
+
+# Resolving library dependencies may disable more libraries. Disable their
+# components too before checking the remaining dependencies.
+check_deps $LIBRARY_LIST
+map 'disable_components $v' $LIBRARY_LIST
 
 check_deps $CONFIG_LIST       \
            $CONFIG_EXTRA      \

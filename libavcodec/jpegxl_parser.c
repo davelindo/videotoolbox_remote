@@ -141,8 +141,8 @@ typedef struct JXLFrame {
     int is_last;
     int full_frame;
 
-    uint32_t total_length;
-    uint32_t body_length;
+    uint64_t total_length;
+    uint64_t body_length;
 } JXLFrame;
 
 typedef struct JXLCodestream {
@@ -359,6 +359,8 @@ static int decode_hybrid_varlen_uint(GetBitContext *gb, JXLEntropyDecoder *dec,
         if (ret < 0)
             return ret;
         dec->num_to_copy += bundle->lz77_min_length;
+        if (dec->num_to_copy < bundle->lz77_min_length)
+            return AVERROR_INVALIDDATA;
         if (bundle->use_prefix_code)
             token = read_prefix_symbol(gb, lz77dist);
         else
@@ -366,8 +368,7 @@ static int decode_hybrid_varlen_uint(GetBitContext *gb, JXLEntropyDecoder *dec,
         ret = read_hybrid_uint(gb, &lz77dist->config, token, &distance);
         if (ret < 0)
             return ret;
-        distance++;
-        distance = FFMIN3(distance, dec->num_decoded, 1 << 20);
+        distance = FFMIN3(distance + UINT64_C(1), dec->num_decoded, 1 << 20);
         dec->copy_pos = dec->num_decoded - distance;
         return decode_hybrid_varlen_uint(gb, dec, bundle, context, hybrid_uint);
     }
@@ -1356,7 +1357,7 @@ static int parse_frame_header(void *avctx, JXLParseContext *ctx, GetBitContext *
     align_get_bits(gb);
 
     for (uint32_t i = 0; i < toc_count; i++) {
-        frame->body_length += 8 * jxl_u32(gb, 0, 1024, 17408, 4211712, 10, 14, 22, 30);
+        frame->body_length += UINT64_C(8) * jxl_u32(gb, 0, 1024, 17408, 4211712, 10, 14, 22, 30);
         if (get_bits_left(gb) < 0)
             return AVERROR_BUFFER_TOO_SMALL;
     }
@@ -1462,6 +1463,8 @@ static int64_t try_parse(AVCodecParserContext *s, AVCodecContext *avctx, JXLPars
     if (ret < 0)
         return ret;
 
+    if (ctx->codestream_length > get_bits_left(&gb))
+        return AVERROR_BUFFER_TOO_SMALL;
     skip_bits_long(&gb, ctx->codestream_length);
 
     if (!ctx->skipped_icc && ctx->codestream.meta.have_icc_profile) {
@@ -1494,7 +1497,8 @@ static int jpegxl_parse(AVCodecParserContext *s, AVCodecContext *avctx,
                         const uint8_t *buf, int buf_size)
 {
     JXLParseContext *ctx = s->priv_data;
-    int next = END_NOT_FOUND, ret;
+    int64_t next = END_NOT_FOUND;
+    int ret;
     const uint8_t *pbuf = ctx->pc.buffer;
     int pindex = ctx->pc.index;
 

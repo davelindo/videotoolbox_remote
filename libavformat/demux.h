@@ -210,6 +210,14 @@ typedef struct FFInputFormat {
      * @return >= 0 on success, a negative AVERROR code on failure
      */
     int (*read_flush)(struct AVFormatContext *s);
+
+    /**
+     * Finalize trims after probing. The rate may be unchanged, in which
+     * case the demuxer can release any temporary packet data.
+     *
+     * @return >= 0 on success, a negative AVERROR code on failure
+     */
+    int (*rescale_probed_trims)(struct AVFormatContext *s, struct AVStream *st, int from_rate);
 } FFInputFormat;
 
 static inline const FFInputFormat *ffifmt(const AVInputFormat *fmt)
@@ -446,17 +454,5 @@ int ff_itunes_parse_smpb(const char *value, int64_t *priming,
                          int64_t *remainder, int64_t *samples);
 
 int ff_buffer_packet(AVFormatContext *s, AVPacket *pkt);
-
-/**
- * Apply the end trim of the stream to a packet whose decoded length the
- * demuxer read from its payload, for a codec without a fixed frame size.
- * The packet keeps its container duration, which a trimmed last packet
- * shortens below its decoded length.
- *
- * @param samples decoded length of the packet, in samples at the stream
- *                sample rate
- * @return 0 or AVERROR(ENOMEM)
- */
-int ff_end_trim_packet(AVStream *st, AVPacket *pkt, int64_t samples);
 
 #endif /* AVFORMAT_DEMUX_H */
