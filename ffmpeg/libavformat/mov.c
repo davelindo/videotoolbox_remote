@@ -6383,6 +6383,16 @@ static int mov_read_keys(MOVContext *c, AVIOContext *pb, MOVAtom atom)
     return 0;
 }
 
+static void mov_free_meta_keys(MOVContext *c)
+{
+    if (c->meta_keys) {
+        for (unsigned i = 1; i < c->meta_keys_count; i++)
+            av_freep(&c->meta_keys[i]);
+        av_freep(&c->meta_keys);
+    }
+    c->meta_keys_count = 0;
+}
+
 static int mov_read_custom(MOVContext *c, AVIOContext *pb, MOVAtom atom)
 {
     int64_t end = av_sat_add64(avio_tell(pb), atom.size);
@@ -6549,19 +6559,37 @@ fail:
 
 static int mov_read_meta(MOVContext *c, AVIOContext *pb, MOVAtom atom)
 {
+    char **meta_keys = NULL;
+    unsigned meta_keys_count = 0;
+    int found_hdlr_mdta = 0;
+    int ret = 0;
+
+    FFSWAP(char **, c->meta_keys, meta_keys);
+    FFSWAP(unsigned, c->meta_keys_count, meta_keys_count);
+    FFSWAP(int, c->found_hdlr_mdta, found_hdlr_mdta);
+
     while (atom.size > 8) {
         uint32_t tag;
-        if (avio_feof(pb))
-            return AVERROR_EOF;
+        if (avio_feof(pb)) {
+            ret = AVERROR_EOF;
+            break;
+        }
         tag = avio_rl32(pb);
         atom.size -= 4;
         if (tag == MKTAG('h','d','l','r')) {
             avio_seek(pb, -8, SEEK_CUR);
             atom.size += 8;
-            return mov_read_default(c, pb, atom);
+            ret = mov_read_default(c, pb, atom);
+            break;
         }
     }
-    return 0;
+
+    mov_free_meta_keys(c);
+    FFSWAP(char **, c->meta_keys, meta_keys);
+    FFSWAP(unsigned, c->meta_keys_count, meta_keys_count);
+    FFSWAP(int, c->found_hdlr_mdta, found_hdlr_mdta);
+
+    return ret;
 }
 
 // return 1 when matrix is identity, 0 otherwise
@@ -7048,6 +7076,10 @@ static int mov_read_trun(MOVContext *c, AVIOContext *pb, MOVAtom atom)
     if (sc->tts_count < sti->nb_index_entries)
         memset(sc->tts_data + sc->tts_count, 0,
                sizeof(*sc->tts_data) * (sti->nb_index_entries - sc->tts_count));
+    if (sc->cenc.sample_frags && sc->cenc.sample_frags_count < sti->nb_index_entries)
+        memset(sc->cenc.sample_frags + sc->cenc.sample_frags_count, 0,
+               sizeof(*sc->cenc.sample_frags) *
+               (sti->nb_index_entries - sc->cenc.sample_frags_count));
 
     if (index_entry_pos < sti->nb_index_entries) {
         // Make hole in index_entries and tts_data for new samples
@@ -7063,7 +7095,10 @@ static int mov_read_trun(MOVContext *c, AVIOContext *pb, MOVAtom atom)
                     sc->cenc.sample_frags + index_entry_pos,
                     sizeof(*sc->cenc.sample_frags) *
                     (sti->nb_index_entries - index_entry_pos));
-        if (index_entry_pos <= sc->current.index)
+        /* Preserve a pending seek. Otherwise samples inserted at the
+         * cursor are the next ones to read. */
+        if (index_entry_pos < sc->current.index ||
+            (index_entry_pos == sc->current.index && sc->seek_pending))
             sc->current.index += entries;
         if (sc->index_tail && index_entry_pos < sc->index_tail->start)
             sc->elst_samples = -1;
@@ -7072,6 +7107,11 @@ static int mov_read_trun(MOVContext *c, AVIOContext *pb, MOVAtom atom)
     sti->nb_index_entries += entries;
     sc->tts_count = sti->nb_index_entries;
     sc->stts_count = sti->nb_index_entries;
+    if (sc->cenc.sample_frags) {
+        memset(sc->cenc.sample_frags + index_entry_pos, 0,
+               sizeof(*sc->cenc.sample_frags) * entries);
+        sc->cenc.sample_frags_count = sti->nb_index_entries;
+    }
     if (flags & MOV_TRUN_SAMPLE_CTS)
         sc->ctts_count = sti->nb_index_entries;
 
@@ -7181,6 +7221,8 @@ static int mov_read_trun(MOVContext *c, AVIOContext *pb, MOVAtom atom)
 
         sti->nb_index_entries -= gap;
         sc->tts_count -= gap;
+        if (sc->cenc.sample_frags)
+            sc->cenc.sample_frags_count -= gap;
         if (index_entry_pos < sc->current.index)
             sc->current.index -= gap;
         entries = i;
@@ -9225,6 +9267,7 @@ static int mov_read_tenc(MOVContext *c, AVIOContext *pb, MOVAtom atom)
 {
     AVStream *st;
     MOVStreamContext *sc;
+    AVEncryptionInfo *info;
     unsigned int version, pattern, is_protected, iv_size;
 
     if (c->fc->nb_streams < 1)
@@ -9243,42 +9286,54 @@ static int mov_read_tenc(MOVContext *c, AVIOContext *pb, MOVAtom atom)
             return AVERROR(ENOMEM);
         }
     }
+    info = sc->cenc.default_encrypted_sample;
 
-    if (atom.size < 20)
+    if (atom.size < 24)
         return AVERROR_INVALIDDATA;
 
     version = avio_r8(pb); /* version */
     avio_rb24(pb); /* flags */
 
     avio_r8(pb); /* reserved */
+    /* nibble-packed default_Crypt_Byte_Block and
+     * default_Skip_Byte_Block */
     pattern = avio_r8(pb);
+    is_protected = avio_r8(pb);
+    iv_size = avio_r8(pb);
 
     if (version > 0) {
-        sc->cenc.default_encrypted_sample->crypt_byte_block = pattern >> 4;
-        sc->cenc.default_encrypted_sample->skip_byte_block = pattern & 0xf;
+        info->crypt_byte_block = pattern >> 4;
+        info->skip_byte_block = pattern & 0xf;
     }
 
-    is_protected = avio_r8(pb);
     sc->cenc.default_is_protected = is_protected;
-    iv_size = avio_r8(pb);
     if (iv_size != 0 && iv_size != 8 && iv_size != 16) {
         av_log(c->fc, AV_LOG_ERROR, "invalid per-sample IV size value\n");
         return AVERROR_INVALIDDATA;
     }
     sc->cenc.per_sample_iv_size = iv_size;
-    if (avio_read(pb, sc->cenc.default_encrypted_sample->key_id, 16) != 16) {
+    if (avio_read(pb, info->key_id, 16) != 16) {
         av_log(c->fc, AV_LOG_ERROR, "failed to read the default key ID\n");
         return AVERROR_INVALIDDATA;
     }
 
-    if (is_protected && !sc->cenc.per_sample_iv_size) {
-        iv_size = avio_r8(pb);
-        if (iv_size != 8 && iv_size != 16) {
+    if (is_protected && !iv_size) {
+        int constant_iv_size;
+        if (atom.size < 25) {
+            av_log(c->fc, AV_LOG_ERROR, "tenc atom too small for the constant IV size\n");
+            return AVERROR_INVALIDDATA;
+        }
+        constant_iv_size = avio_r8(pb);
+        if (constant_iv_size != 8 && constant_iv_size != 16) {
             av_log(c->fc, AV_LOG_ERROR, "invalid default_constant_IV_size in tenc atom\n");
             return AVERROR_INVALIDDATA;
         }
+        if (atom.size < 25 + constant_iv_size) {
+            av_log(c->fc, AV_LOG_ERROR, "tenc atom too small for the constant IV\n");
+            return AVERROR_INVALIDDATA;
+        }
 
-        if (avio_read(pb, sc->cenc.default_encrypted_sample->iv, iv_size) != iv_size) {
+        if (avio_read(pb, info->iv, constant_iv_size) != constant_iv_size) {
             av_log(c->fc, AV_LOG_ERROR, "failed to read the default IV\n");
             return AVERROR_INVALIDDATA;
         }
@@ -9562,11 +9617,31 @@ static int cens_scheme_decrypt(MOVContext *c, MOVStreamContext *sc, AVEncryption
     return 0;
 }
 
+static void cbcs_decrypt_range(struct AVAES *aes, const AVEncryptionInfo *sample,
+                               uint8_t *data, int size)
+{
+    uint8_t iv[16];
+
+    memcpy(iv, sample->iv, sizeof(iv));
+    if (!sample->skip_byte_block) {
+        av_aes_crypt(aes, data, data, size / 16, iv, 1);
+    } else if (sample->crypt_byte_block) {
+        while (size >= 16) {
+            int crypt_blocks = FFMIN(sample->crypt_byte_block, size / 16);
+            int skip_bytes;
+
+            av_aes_crypt(aes, data, data, crypt_blocks, iv, 1);
+            size -= 16 * crypt_blocks;
+            skip_bytes = FFMIN(16 * sample->skip_byte_block, size);
+            data += 16 * crypt_blocks + skip_bytes;
+            size -= skip_bytes;
+        }
+    }
+}
+
 static int cbcs_scheme_decrypt(MOVContext *c, MOVStreamContext *sc, AVEncryptionInfo *sample, uint8_t *input, int size)
 {
-    int i, ret, rem_bytes;
-    uint8_t iv[16];
-    uint8_t *data;
+    int i, ret;
     uint8_t decryption_key[16];
 
     if (!sc->cenc.aes_ctx) {
@@ -9589,13 +9664,8 @@ static int cbcs_scheme_decrypt(MOVContext *c, MOVStreamContext *sc, AVEncryption
 
     /* whole-block full sample encryption */
     if (!sample->subsample_count) {
-        /* decrypt the whole packet */
-        memcpy(iv, sample->iv, 16);
-        av_aes_crypt(sc->cenc.aes_ctx, input, input, size/16, iv, 1);
+        cbcs_decrypt_range(sc->cenc.aes_ctx, sample, input, size);
         return 0;
-    } else if (!sample->crypt_byte_block && !sample->skip_byte_block) {
-        av_log(c->fc, AV_LOG_ERROR, "pattern encryption is not present in 'cbcs' scheme\n");
-        return AVERROR_INVALIDDATA;
     }
 
     for (i = 0; i < sample->subsample_count; i++) {
@@ -9608,20 +9678,8 @@ static int cbcs_scheme_decrypt(MOVContext *c, MOVStreamContext *sc, AVEncryption
         input += sample->subsamples[i].bytes_of_clear_data;
         size -= sample->subsamples[i].bytes_of_clear_data;
 
-        /* decrypt the encrypted bytes */
-        memcpy(iv, sample->iv, 16);
-        data = input;
-        rem_bytes = sample->subsamples[i].bytes_of_protected_data;
-        while (rem_bytes > 0) {
-            if (rem_bytes < 16*sample->crypt_byte_block) {
-                break;
-            }
-            av_aes_crypt(sc->cenc.aes_ctx, data, data, sample->crypt_byte_block, iv, 1);
-            data += 16*sample->crypt_byte_block;
-            rem_bytes -= 16*sample->crypt_byte_block;
-            data += FFMIN(16*sample->skip_byte_block, rem_bytes);
-            rem_bytes -= FFMIN(16*sample->skip_byte_block, rem_bytes);
-        }
+        cbcs_decrypt_range(sc->cenc.aes_ctx, sample, input,
+                           sample->subsamples[i].bytes_of_protected_data);
         input += sample->subsamples[i].bytes_of_protected_data;
         size -= sample->subsamples[i].bytes_of_protected_data;
     }
@@ -9666,7 +9724,8 @@ static int cenc_filter(MOVContext *mov, MOVStreamContext *sc, AVPacket *pkt,
     if (sample_index < sc->stbl_index_entries) {
         encryption_index = sc->cenc.encryption_index;
     } else {
-        MOVFragmentStreamInfo *info = sc->cenc.sample_frags ?
+        MOVFragmentStreamInfo *info = sample_index >= 0 &&
+                                      sample_index < sc->cenc.sample_frags_count ?
                                       sc->cenc.sample_frags[sample_index] : NULL;
         if (info) {
             // Note this only supports encryption info in the first sample descriptor.
@@ -11911,12 +11970,7 @@ static int mov_read_close(AVFormatContext *s)
     avformat_free_context(mov->dv_fctx);
     mov->dv_fctx = NULL;
 
-    if (mov->meta_keys) {
-        for (i = 1; i < mov->meta_keys_count; i++) {
-            av_freep(&mov->meta_keys[i]);
-        }
-        av_freep(&mov->meta_keys);
-    }
+    mov_free_meta_keys(mov);
 
     av_freep(&mov->trex_data);
     av_freep(&mov->bitrates);
@@ -13847,53 +13901,52 @@ static int should_retry(AVIOContext *pb, int error_code) {
     return 1;
 }
 
-/**
- * Set the root atom to read after the fragment at index, whose headers have
- * been read: the box after its moof, as an index read from an mfra may not
- * list every fragment, or the next fragment of the index when the item was
- * not parsed as a moof.
- */
-static void mov_set_next_root_atom(MOVContext *mov, int index)
-{
-    if (mov->frag_index.item[index].moof_end)
-        mov->next_root_atom = mov->frag_index.item[index].moof_end;
-    else if (index + 1 < mov->frag_index.nb_items)
-        mov->next_root_atom = mov->frag_index.item[index + 1].moof_offset;
-}
-
+/* Return positive for newly read headers, zero for an indexed fragment. */
 static int mov_switch_root(AVFormatContext *s, int64_t target, int index)
 {
     int ret;
     MOVContext *mov = s->priv_data;
+    MOVFragmentIndex *fi = &mov->frag_index;
+    int64_t next = 0;
 
-    if (index >= 0 && index < mov->frag_index.nb_items)
-        target = mov->frag_index.item[index].moof_offset;
+    if (index >= 0) {
+        target = fi->item[index].moof_offset;
+    } else if (target >= 0) {
+        index = search_frag_moof_offset(fi, target);
+        if (index == fi->nb_items || fi->item[index].moof_offset != target)
+            index = -1;
+    }
+
+    if (index >= 0) {
+        if (index + 1 < fi->nb_items)
+            next = fi->item[index + 1].moof_offset;
+        if (fi->item[index].headers_read) {
+            /* A sparse mfra can omit fragments after this moof. */
+            mov->next_root_atom = fi->item[index].moof_end ? fi->item[index].moof_end : next;
+            return 0;
+        }
+    }
     if (target >= 0 && avio_seek(s->pb, target, SEEK_SET) != target) {
         av_log(mov->fc, AV_LOG_ERROR, "root atom offset 0x%"PRIx64": partial file\n", target);
         return AVERROR_INVALIDDATA;
     }
 
-    mov->next_root_atom = 0;
-    if ((index < 0 && target >= 0) || index >= mov->frag_index.nb_items)
-        index = search_frag_moof_offset(&mov->frag_index, target);
-    if (index >= 0 && index < mov->frag_index.nb_items &&
-        mov->frag_index.item[index].moof_offset == target) {
-        if (mov->frag_index.item[index].headers_read) {
-            mov_set_next_root_atom(mov, index);
-            return 0;
-        }
-        if (index + 1 < mov->frag_index.nb_items)
-            mov->next_root_atom = mov->frag_index.item[index + 1].moof_offset;
-    }
-
+    mov->next_root_atom = next;
     mov->found_mdat = 0;
     mov->pssh_side_data = NULL;
 
     ret = mov_read_default(mov, s->pb, (MOVAtom){ AV_RL32("root"), INT64_MAX });
     if (ret < 0)
         return ret;
-    if (avio_feof(s->pb))
+    /* With media before its moof, the last fragment has no following
+     * mdat to stop the root scan. Its complete index is still usable. */
+    if (avio_feof(s->pb) && (s->pb->error || index < 0 || index != fi->current ||
+                             !fi->item[index].moof_end ||
+                             fi->item[index].moof_end > avio_tell(s->pb)))
         return AVERROR_EOF;
+    /* A sidx reference may start before the moof we just read. */
+    if (index >= 0 && index < fi->current && mov->fragment.moof_offset < avio_tell(s->pb))
+        fi->item[index].headers_read = 1;
     av_log(s, AV_LOG_TRACE, "read fragments, offset 0x%"PRIx64"\n", avio_tell(s->pb));
 
     return 1;
@@ -14155,7 +14208,10 @@ static int mov_read_packet(AVFormatContext *s, AVPacket *pkt)
 
         // Discard current fragment index
         if (mov->frag_index.allocated_size > 0) {
-            for(int i = 0; i < mov->frag_index.nb_items; i++) {
+            for (int i = 0; i < mov->frag_index.nb_items; i++) {
+                MOVFragmentStreamInfo *frag = mov->frag_index.item[i].stream_info;
+                for (int j = 0; j < mov->frag_index.item[i].nb_stream_info; j++)
+                    mov_free_encryption_index(&frag[j].encryption_index);
                 av_freep(&mov->frag_index.item[i].stream_info);
             }
             av_freep(&mov->frag_index.item);
@@ -14173,9 +14229,13 @@ static int mov_read_packet(AVFormatContext *s, AVPacket *pkt)
             ff_packet_list_free(&msc->edit_preroll);
             // The new fragments start at coded sample 0
             mov_set_current(msc, (MOVSampleCursor){ msc->index_ranges, 0 });
+            msc->seek_pending = 0;
             msc->stbl_index_entries = 0;
             msc->stsc_count = 0;
             msc->stsc_fragment_count = 0;
+            av_freep(&msc->cenc.sample_frags);
+            msc->cenc.sample_frags_allocated_size = 0;
+            msc->cenc.sample_frags_count = 0;
 
             // Discard current index entries
             avsti = ffstream(avst);
@@ -14246,6 +14306,7 @@ static int mov_read_packet(AVFormatContext *s, AVPacket *pkt)
     }
     projected.timestamp = mov_edit_dts(sc, decode_edit, projected.timestamp);
     sample = &projected;
+    sc->seek_pending = 0;
     mov_current_sample_inc(sc);
 
     // Multi-extent items must not be clipped at the next root atom: their
@@ -14526,7 +14587,7 @@ static int mov_seek_fragment(AVFormatContext *s, AVStream *st, int64_t timestamp
     MOVStreamContext *sc = st->priv_data;
     int index, ret;
 
-    if (!mov->frag_index.complete)
+    if (!mov->frag_index.complete || !mov->frag_index.nb_items)
         return 0;
 
     /* For an open video edit, use the same reorder correction for the
@@ -14544,11 +14605,8 @@ static int mov_seek_fragment(AVFormatContext *s, AVStream *st, int64_t timestamp
         const MOVFragmentStreamInfo *info;
         int64_t media_time;
 
-        if (!mov->frag_index.item[index].headers_read) {
-            if ((ret = mov_switch_root(s, -1, index)) < 0)
-                return ret;
-        } else
-            mov_set_next_root_atom(mov, index);
+        if ((ret = mov_switch_root(s, -1, index)) < 0)
+            return ret;
 
         /* TFRA locates the fragment, but its TFDT can put the first
          * audio sample after the requested media time. */
@@ -14562,7 +14620,7 @@ static int mov_seek_fragment(AVFormatContext *s, AVStream *st, int64_t timestamp
             break;
         index--;
     }
-    return 0;
+    return index;
 }
 
 static int is_open_key_sample(const MOVStreamContext *sc, int sample)
@@ -14660,9 +14718,11 @@ static int mov_index_is_contiguous(MOVContext *mov, int64_t start, int64_t end)
 
     if (!frag_index->complete)
         return 1;
+    /* A cached sidx prefix locates a moof but does not account for
+     * intervening fragments omitted from the index. */
     for (int i = FFMAX(search_frag_moof_offset(frag_index, start) - 1, 0);
          i < frag_index->nb_items && frag_index->item[i].moof_offset < end; i++)
-        if (!frag_index->item[i].headers_read)
+        if (!frag_index->item[i].moof_end)
             return 0;
     return 1;
 }
@@ -14801,7 +14861,7 @@ static MOVSampleCursor mov_search_range(const FFStream *sti, const MOVIndexRange
 }
 
 static MOVSampleCursor mov_search_edit_index(AVStream *st, int64_t timestamp,
-                                            int64_t presentation, int flags)
+                                            int64_t presentation, int flags, int nb_entries)
 {
     const MOVStreamContext *sc = st->priv_data;
     const FFStream *sti = cffstream(st);
@@ -14811,7 +14871,8 @@ static MOVSampleCursor mov_search_edit_index(AVStream *st, int64_t timestamp,
 
     if (!range) {
         timestamp = av_sat_add64(timestamp, sc->time_offset);
-        return (MOVSampleCursor){ NULL, av_index_search_timestamp(st, timestamp, flags) };
+        return (MOVSampleCursor){ NULL, ff_index_search_timestamp(sti->index_entries, nb_entries,
+                                                                  timestamp, flags) };
     }
     /* IAMF substreams share the edits of the stream that has the index. */
     if (!sti->nb_index_entries)
@@ -14856,24 +14917,31 @@ static MOVSampleCursor mov_search_edit_index(AVStream *st, int64_t timestamp,
 /**
  * @param target the presentation time a recovery point must recover by, the
  *               requested one for every stream
+ * @param check_pts whether a video key must also be presented by target
  */
 static int mov_seek_stream(AVFormatContext *s, AVStream *st, int64_t timestamp,
-                           int64_t presentation, int64_t target, int flags)
+                           int64_t presentation, int64_t target, int flags, int check_pts)
 {
+    MOVContext *mov = s->priv_data;
     MOVStreamContext *sc = st->priv_data;
     FFStream *const sti = ffstream(st);
+    const int key_seek = (flags & AVSEEK_FLAG_BACKWARD) && !(flags & AVSEEK_FLAG_ANY) &&
+                         st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && st->discard < AVDISCARD_ALL;
     MOVSampleCursor sample;
-    int ret;
+    int fragment, nb_entries, ret;
+    int64_t dts;
 
-    // Here we consider timestamp to be PTS, hence try to offset it so that we
-    // can search over the DTS timeline.
-    const int64_t dts = timestamp - (sc->min_corrected_pts + sc->dts_shift);
+    check_pts &= key_seek;
+retry:
+    dts = av_sat_sub64(timestamp, av_sat_add64(sc->min_corrected_pts, sc->dts_shift));
+    fragment = mov_seek_fragment(s, st, sc->index_ranges ? timestamp : dts, presentation);
+    if (fragment < 0)
+        return fragment;
+    nb_entries = sti->nb_index_entries;
 
-    ret = mov_seek_fragment(s, st, sc->index_ranges ? timestamp : dts, presentation);
-    if (ret < 0)
-        return ret;
-    /* The edits map the samples the fragment added, and offset the search. */
-    ret = mov_update_edit_timeline(s->priv_data, st);
+search:
+    /* Rebuild the edit map before searching newly indexed samples. */
+    ret = mov_update_edit_timeline(mov, st);
     if (ret < 0)
         return ret;
     if (!sc->index_ranges)
@@ -14881,7 +14949,33 @@ static int mov_seek_stream(AVFormatContext *s, AVStream *st, int64_t timestamp,
     if (presentation == AV_NOPTS_VALUE)
         presentation = timestamp;
 
-    sample = mov_search_edit_index(st, timestamp, presentation, flags);
+    sample = mov_search_edit_index(st, timestamp, presentation, flags, nb_entries);
+    /* An earlier indexed key can hide one in an unread fragment. */
+    while (check_pts && fragment > 0) {
+        MOVFragmentIndex *fi = &mov->frag_index;
+        /* A separate sidx entry precedes the actual moof. */
+        int moof = fi->item[fragment].moof_end ? fragment : fragment + 1;
+        const MOVFragmentIndexItem *item = moof < fi->nb_items ? &fi->item[moof] : NULL;
+        const MOVFragmentStreamInfo *info = NULL;
+
+        /* update_frag_index() stores tracks in stream order. */
+        if (item && st->index < item->nb_stream_info)
+            info = &item->stream_info[st->index];
+        if (!info || info->id != sc->id)
+            info = get_frag_stream_info(fi, moof, sc->id);
+
+        if (info && info->index_base >= 0 && sample.index >= info->index_base)
+            break;
+        ret = mov_switch_root(s, -1, --fragment);
+        if (ret < 0)
+            return ret;
+        if (ret > 0) {
+            /* Insertion moves index_base past the new samples. Without
+             * edits the suffix we already searched cannot gain a key. */
+            nb_entries = info && info->index_base >= 0 ? info->index_base : sti->nb_index_entries;
+            goto search;
+        }
+    }
     av_log(s, AV_LOG_TRACE, "stream %d, timestamp %"PRId64", sample %d\n", st->index, timestamp, sample.index);
     /* With edits, the search already handles targets before the start. */
     if (sample.index < 0 && !sc->index_ranges && sti->nb_index_entries &&
@@ -14898,7 +14992,7 @@ static int mov_seek_stream(AVFormatContext *s, AVStream *st, int64_t timestamp,
             break;
         timestamp    = av_sat_sub64(timestamp, step);
         presentation = av_sat_sub64(presentation, step);
-        previous = mov_search_edit_index(st, timestamp, presentation, flags);
+        previous = mov_search_edit_index(st, timestamp, presentation, flags, sti->nb_index_entries);
         if (previous.index < 0)
             return AVERROR_INVALIDDATA;
         /* Keep the original sample if backing up finds another unusable key. */
@@ -14911,11 +15005,22 @@ static int mov_seek_stream(AVFormatContext *s, AVStream *st, int64_t timestamp,
             break;
     }
 
+    /* A later key can lose leading pictures of the preceding GOP. */
+    if (check_pts && sample.index > 0) {
+        const MOVIndexRange *edit = sample.range && sample.range->end ? sample.range : sc->open_edit;
+        int64_t pts = mov_edit_dts(sc, edit, mov_sample_pts(sc, sti, sample.index));
+        int64_t before = av_sat_sub64(mov_edit_dts(sc, edit, sti->index_entries[sample.index].timestamp), 1);
+
+        if (pts > target && before < timestamp && before < presentation) {
+            timestamp = av_sat_add64(before, av_sat_add64(sc->min_corrected_pts, sc->dts_shift));
+            presentation = before;
+            goto retry;
+        }
+    }
+
     mov_set_current(sc, sample);
-    if (ffformatcontext(s)->seek_has_preroll_flag && sample.index > 0 &&
-        (flags & AVSEEK_FLAG_BACKWARD) &&
-        st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
-        st->discard < AVDISCARD_ALL && !(flags & AVSEEK_FLAG_ANY))
+    sc->seek_pending = 1;
+    if (ffformatcontext(s)->seek_has_preroll_flag && sample.index > 0 && key_seek)
         sc->current.index = mov_recovery_seek(s, st, sample.index, target);
     av_log(s, AV_LOG_TRACE, "stream %d, found sample %d\n", st->index, sc->current.index);
 
@@ -14940,6 +15045,27 @@ static int64_t mov_get_skip_samples(AVStream *st, int sample)
     return FFMAX(st->codecpar->initial_padding - off, 0);
 }
 
+static int64_t mov_seek_anchor(const AVStream *st, AVRational time_base,
+                               int64_t dts, int64_t pts, int preroll)
+{
+    const AVCodecParameters *par = st->codecpar;
+    int64_t delay = 0;
+
+    if (par->codec_type == AVMEDIA_TYPE_AUDIO && pts > dts) {
+        /* A seek with explicit preroll has already moved the primary DTS. */
+        if (preroll || par->seek_preroll <= 0 || par->sample_rate <= 0)
+            pts = dts;
+        else
+            delay = av_rescale_q_rnd(par->seek_preroll, (AVRational){ 1, par->sample_rate },
+                                     st->time_base, AV_ROUND_UP);
+    }
+    if (pts == dts)
+        return av_rescale_q(dts, time_base, st->time_base);
+
+    /* Rounding the PTS up can skip a cue still active at the seek point. */
+    return av_sat_sub64(av_rescale_q_rnd(pts, time_base, st->time_base, AV_ROUND_DOWN), delay);
+}
+
 static int mov_read_seek(AVFormatContext *s, int stream_index, int64_t sample_time, int flags)
 {
     MOVContext *mc = s->priv_data;
@@ -14959,7 +15085,7 @@ static int mov_read_seek(AVFormatContext *s, int stream_index, int64_t sample_ti
     if (si->seek_has_preroll_flag)
         recovery_target = av_rescale_q(si->seek_ts, si->seek_time_base,
                                        st->time_base);
-    sample = mov_seek_stream(s, st, sample_time, AV_NOPTS_VALUE, recovery_target, flags);
+    sample = mov_seek_stream(s, st, sample_time, AV_NOPTS_VALUE, recovery_target, flags, 0);
     if (sample < 0)
         return sample;
 
@@ -14972,17 +15098,21 @@ static int mov_read_seek(AVFormatContext *s, int stream_index, int64_t sample_ti
     }
 
     if (mc->seek_individually) {
-        /* adjust seek timestamp to found sample timestamp */
+        const AVRational time_base = st->time_base;
         const MOVStreamContext *sc = st->priv_data;
         const MOVIndexRange *edit = mov_current_edit(sc);
-        int64_t seek_timestamp = mov_edit_dts(sc, edit, sti->index_entries[sample].timestamp);
+        int64_t seek_dts = mov_edit_dts(sc, edit, sti->index_entries[sample].timestamp);
         int64_t next_root_atom = mc->next_root_atom;
         int64_t presentation = AV_NOPTS_VALUE;
         const enum AVMediaType seek_type = st->codecpar->codec_type;
+        int64_t seek_pts = seek_dts;
 
         if (seek_type == AVMEDIA_TYPE_VIDEO)
             presentation = FFMAX(edit ? edit->presentation_start : INT64_MIN,
                                  mov_edit_dts(sc, edit, mov_sample_pts(sc, sti, sample)));
+        if ((flags & AVSEEK_FLAG_BACKWARD) && presentation != AV_NOPTS_VALUE &&
+            av_compare_ts(presentation, time_base, si->seek_ts, si->seek_time_base) <= 0)
+            seek_pts = presentation;
         sti->skip_samples = mov_get_skip_samples(st, sample);
 
         for (i = 0; i < s->nb_streams; i++) {
@@ -14995,14 +15125,14 @@ static int mov_read_seek(AVFormatContext *s, int stream_index, int64_t sample_ti
                 continue;
 
             mc->next_root_atom = 0;
-            timestamp = av_rescale_q(seek_timestamp, s->streams[stream_index]->time_base, st->time_base);
+            timestamp = mov_seek_anchor(st, time_base, seek_dts, seek_pts, si->seek_has_preroll_flag);
             /* the video search takes a presentation time, undo its offset */
-            if (seek_type == AVMEDIA_TYPE_VIDEO && st->codecpar->codec_type == seek_type)
+            if (seek_pts == seek_dts && seek_type == AVMEDIA_TYPE_VIDEO && st->codecpar->codec_type == seek_type)
                 timestamp = av_sat_add64(timestamp, av_sat_add64(sc->min_corrected_pts, sc->dts_shift));
             if (presentation != AV_NOPTS_VALUE &&
                 (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO || st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO))
-                edit_time = av_rescale_q(presentation, s->streams[stream_index]->time_base, st->time_base);
-            target    = av_rescale_q(recovery_target, s->streams[stream_index]->time_base, st->time_base);
+                edit_time = av_rescale_q(presentation, time_base, st->time_base);
+            target = av_rescale_q_rnd(si->seek_ts, si->seek_time_base, st->time_base, AV_ROUND_DOWN);
             /* Next to seeked audio, its discarded pre-roll must come before. */
             if (si->seek_has_preroll_flag && seek_type == AVMEDIA_TYPE_AUDIO &&
                 st->codecpar->codec_type == seek_type &&
@@ -15010,7 +15140,7 @@ static int mov_read_seek(AVFormatContext *s, int stream_index, int64_t sample_ti
                 timestamp = av_sat_sub64(timestamp, av_rescale_q(st->codecpar->seek_preroll,
                                                                  (AVRational){ 1, st->codecpar->sample_rate },
                                                                  st->time_base));
-            sample = mov_seek_stream(s, st, timestamp, edit_time, target, flags);
+            sample = mov_seek_stream(s, st, timestamp, edit_time, target, flags, seek_pts != seek_dts);
             if (sample >= 0)
                 sti->skip_samples = mov_get_skip_samples(st, sample);
 
@@ -15030,6 +15160,7 @@ static int mov_read_seek(AVFormatContext *s, int stream_index, int64_t sample_ti
             st = s->streams[i];
             sc = st->priv_data;
             mov_rewind_samples(sc);
+            sc->seek_pending = 1;
         }
         while (1) {
             MOVStreamContext *sc;

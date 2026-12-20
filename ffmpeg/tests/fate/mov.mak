@@ -329,11 +329,90 @@ FATE_MOV_FFMPEG_SAMPLES-$(call REMUX, MP4 MOV, H264_DEMUXER H264_PARSER H264_DEC
                           += fate-mov-mp4-h264-intra-refresh-seek-large-sei
 fate-mov-mp4-h264-intra-refresh-seek-large-sei: CMD = transcode h264 $(TARGET_SAMPLES)/h264/intra_refresh.h264 mp4 "-c copy -bsf:v h264_metadata=sei_user_data=dc45e9bde2d19e43dc45e9bde2d19e43+$(FATE_MOV_SEI_USER_DATA)" "-frames:v 2" "" "" "-seek_flags preroll -ss 4.5"
 
+# Dropping non-key packets must retain each key packet's composition offset.
+FATE_MOV_FFMPEG-$(call REMUX, MP4 MOV, MPEG4_ENCODER MPEG4_DECODER LAVFI_INDEV TESTSRC2_FILTER WRAPPED_AVFRAME_DECODER) \
+                += fate-mov-mp4-discard-nonkey-timing
+fate-mov-mp4-discard-nonkey-timing: CMD = transcode lavfi "testsrc2=s=64x64:r=25:d=0.48" mp4 \
+    "-c:v mpeg4 -g 4 -bf 2" "-map 0:v -c copy" "" "" "-copyts -nofind_stream_info -discard:v nokey"
+
 # The same seek with two copies of the video track, to check that the second
 # track lands on the same key sample as the first one.
 FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call REMUX, MP4 MOV, H264_DEMUXER H264_PARSER H264_DECODER EXTRACT_EXTRADATA_BSF RAWVIDEO_ENCODER) \
                           += fate-mov-mp4-h264-intra-refresh-seek-two-tracks
 fate-mov-mp4-h264-intra-refresh-seek-two-tracks: CMD = transcode h264 $(TARGET_SAMPLES)/h264/intra_refresh.h264 mp4 "-map 0:v -map 0:v -c copy" "-map 0:v:1 -frames:v 2" "-seek_flags preroll -read_intervals 4.5%+\#4 -show_entries packet=stream_index,pts,flags -print_format compact" "" "-seek_flags preroll -ss 4.5"
+
+# The same with B-frames: both tracks land on the 4.2 s key sample.
+FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call REMUX, MP4 MOV) \
+                          += fate-mov-mp4-h264-bframes-seek-two-tracks
+fate-mov-mp4-h264-bframes-seek-two-tracks: CMD = transcode mov $(TARGET_SAMPLES)/mov/buck480p30_na.mp4 mp4 "-t 5 -map 0:v -map 0:v -c copy" "-map 0:v:1 -c copy -frames:v 1" "-seek_flags preroll -read_intervals 4.5%+\#4 -show_entries packet=stream_index,pts,flags -print_format compact"
+
+# A backward seek just before 0.24 s must not round up to the secondary key.
+FATE_MOV_FFMPEG_FFPROBE-$(call TRANSCODE, MPEG4, MP4 MOV, LAVFI_INDEV TESTSRC2_FILTER WRAPPED_AVFRAME_DECODER) \
+                        += fate-mov-mp4-seek-mixed-timescales
+fate-mov-mp4-seek-mixed-timescales: CMD = transcode lavfi "testsrc2=s=64x64:r=25:d=0.48" mp4 \
+    "-map 0:v -map 0:v -c:v mpeg4 -g:v:0 4 -bf:v:0 1 -g:v:1 6 -bf:v:1 2 -enc_time_base:v:0 1/64000 -enc_time_base:v:1 1/16000" \
+    "-map 0:v:1 -c copy -frames:v 1" \
+    "-read_intervals 0.239999%+\#4 -show_entries packet=stream_index,pts,dts,flags -print_format compact"
+
+# The key at 4.48 s still falls in the subtitle ending at 4.5 s.
+FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call DEMMUX, MOV, MP4, LAVFI_INDEV COLOR_FILTER WRAPPED_AVFRAME_DECODER \
+    MPEG4_ENCODER SRT_DEMUXER SUBRIP_DECODER MOVTEXT_ENCODER) += fate-mov-seek-subtitle-rounding
+fate-mov-seek-subtitle-rounding: CMD = run_with_temp \
+    "$(FFMPEG) -nostdin -v error -f lavfi -i color=s=16x16:r=25:d=5 -i $(TARGET_SAMPLES)/sub/SubRip_capability_tester.srt \
+    -t 5 -map 0:v -map 1:s -c:v mpeg4 -threads:v 1 -g 4 -bf 1 -c:s mov_text -time_base:s 1/10 -y" \
+    "ffprobe$(PROGSSUF)$(EXESUF) -v error -nofind_stream_info -read_intervals 4.48%+\#1 \
+    -show_entries packet=stream_index,pts,duration -of compact" mp4
+
+# The video time base rounds 0.1596 s to a key at 0.160 s. Only at the
+# exact key time may the audio seek use that key's PTS and declared preroll.
+FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call TRANSCODE, MPEG4, MP4 MOV, LAVFI_INDEV TESTSRC2_FILTER WRAPPED_AVFRAME_DECODER AAC_DECODER) \
+                        += fate-mov-seek-audio-rounding
+fate-mov-seek-audio-rounding: CMD = transcode lavfi "testsrc2=s=64x64:r=25:d=1" mp4 \
+    "-t 1 -map 0:v -map 1:a -c:v mpeg4 -bf:v 1 -g:v 4 -video_track_timescale 1000 -c:a copy" \
+    "-map 0:v -c copy -frames:v 1" \
+    "-read_intervals 0.159600%+\#3,0.160000%+\#3 -show_entries packet=stream_index,pts,dts -print_format compact" \
+    "-i $(TARGET_SAMPLES)/h264/twofields_packet.mp4"
+
+# The secondary key is in an intervening fragment that has not been read.
+FATE_MOV_FFMPEG_FFPROBE-$(call TRANSCODE, MPEG4, MP4 MOV, LAVFI_INDEV TESTSRC2_FILTER WRAPPED_AVFRAME_DECODER) \
+                        += fate-mov-frag-seek-secondary-key
+fate-mov-frag-seek-secondary-key: CMD = transcode lavfi "testsrc2=s=48x32:r=25:d=2" mp4 \
+    "-map 0:v -map 0:v -c:v mpeg4 -threads:v 1 -g:v:0 4 -bf:v:0 2 -g:v:1 11 -bf:v:1 1 -movflags empty_moov+frag_keyframe" \
+    "-map 0:v:1 -frames:v 5 -fps_mode passthrough" \
+    "-nofind_stream_info -use_mfra_for dts -read_intervals 0.64%+\#4 -show_entries packet=stream_index,pts,dts,flags -of compact" \
+    "" "-analyzeduration 1 -fpsprobesize 0 -probesize 32 -copyts -use_mfra_for dts -seek_timestamp 1 -ss 0.64"
+
+# Both truns reference the first black frame (data_offset = -12 in the
+# second trun). Replace the second mdat with free so the last moof reaches
+# EOF without a following mdat. Both timestamps must still be returned.
+FATE_MOV_FFMPEG_FFPROBE-$(call DEMMUX, MOV, MOV, COLOR_FILTER RAWVIDEO_ENCODER) += fate-mov-seek-final-moof
+fate-mov-seek-final-moof: CMD = run_with_patched_temp \
+    "$(FFMPEG) -nostdin -v error -filter_complex color=s=2x2:r=1:d=2 -pix_fmt rgb24 \
+    -c:v rawvideo -threads:v 1 -fflags +bitexact -video_track_timescale 1 \
+    -movflags empty_moov+frag_every_frame+default_base_moof -y" \
+    "ffprobe$(PROGSSUF)$(EXESUF) -v error -nofind_stream_info -use_mfra_for dts \
+    -read_intervals 0% -show_entries packet=pts,pos -of csv=p=0" mov \
+    893 "\0377\0377\0377\0364" 905 "free"
+
+# Keep only the first and third primary tfra entries, filling the rest with
+# a free box. Both seeks must read the middle fragment after the cached key.
+FATE_MOV_FFMPEG_FFPROBE-$(call DEMMUX, MOV, MP4, COLOR_FILTER SPLIT_FILTER MPEG4_ENCODER) += fate-mov-seek-sparse-secondary
+fate-mov-seek-sparse-secondary: CMD = run_with_patched_temp \
+    "$(FFMPEG) -nostdin -v error -filter_complex color=s=2x2:r=25:d=0.4,split=2 \
+    -c:v mpeg4 -threads:v 1 -g:v:0 4 -bf:v:0 2 -g:v:1 11 -bf:v:1 1 -flags +bitexact -fflags +bitexact \
+    -movflags empty_moov+frag_keyframe+default_base_moof -y" \
+    "ffprobe$(PROGSSUF)$(EXESUF) -v error -nofind_stream_info -use_mfra_for pts -read_intervals 0.4%,0.4% \
+    -show_entries packet=stream_index,pts,dts,pos,flags -of csv=p=0" mp4 \
+    2274 "\\0076" 2294 "\\0002" 2320 "\\0024" 2328 "\\0007\\0275" 2336 "\\0144free"
+
+# An AAC frame of preroll is shorter than one tick of the video clock.
+FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call TRANSCODE, MPEG4, MP4 MOV, LAVFI_INDEV TESTSRC2_FILTER WRAPPED_AVFRAME_DECODER AAC_DECODER) \
+                        += fate-mov-seek-aac-coarse-video-clock
+fate-mov-seek-aac-coarse-video-clock: CMD = transcode lavfi "testsrc2=s=48x32:r=10:d=1" mp4 \
+    "-t 1 -map 0:v -map 1:a -c:v mpeg4 -g:v 4 -bf:v 1 -video_track_timescale 10 -c:a copy" \
+    "-map 0:v -c copy -frames:v 1" \
+    "-read_intervals 0.8%+\#4 -show_entries packet=stream_index,pts,dts -of compact" \
+    "-i $(TARGET_SAMPLES)/h264/twofields_packet.mp4"
 
 # Seek both tracks to the same key sample despite the composition offsets.
 FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call ALLYES, MOV_DEMUXER MP4_MUXER FILE_PROTOCOL) += fate-mov-mp4-ctts-seek-two-tracks
@@ -445,6 +524,18 @@ FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call TRANSCODE, TTML SUBRIP, MP4 MOV, SRT_DEMU
 fate-mov-mp4-ttml-stpp: CMD = transcode srt $(TARGET_SAMPLES)/sub/SubRip_capability_tester.srt mp4 "-map 0:s -c:s ttml -time_base:s 1:1000" "-map 0 -c copy" "-of json -show_entries packet:stream=index,codec_type,codec_tag_string,codec_tag,codec_name,time_base,start_time,duration_ts,duration,nb_frames,nb_read_packets:stream_tags"
 fate-mov-mp4-ttml-dfxp: CMD = transcode srt $(TARGET_SAMPLES)/sub/SubRip_capability_tester.srt mp4 "-map 0:s -c:s ttml -time_base:s 1:1000 -tag:s dfxp -strict unofficial" "-map 0 -c copy" "-of json -show_entries packet:stream=index,codec_type,codec_tag_string,codec_tag,codec_name,time_base,start_time,duration_ts,duration,nb_frames,nb_read_packets:stream_tags"
 
+FATE_MOV_FFMPEG_FFPROBE-$(call TRANSCODE, MOVTEXT SRT, MP4 MOV, SRT_DEMUXER) += fate-mov-subtitle-long-gap
+fate-mov-subtitle-long-gap: CMD = transcode srt $(SRC_PATH)/tests/mov-subtitle-long-gap.srt mp4 "-map 0:s -c:s mov_text -time_base:s 1:1000000" "-map 0:s -c:s copy" "-show_entries packet=pts,dts,duration:stream=index,codec_name,time_base,start_time,duration_ts,duration -of compact"
+
+FATE_MOV_FFMPEG_FFPROBE-$(call TRANSCODE, MOVTEXT SRT, MP4 MOV, SRT_DEMUXER NULL_MUXER) += fate-mov-subtitle-long-gap-negative-start
+fate-mov-subtitle-long-gap-negative-start: CMD = transcode srt $(SRC_PATH)/tests/mov-subtitle-long-gap.srt mp4 "-map 0:s -c:s mov_text -time_base:s 1:1000000 -avoid_negative_ts disabled" "-map 0:s -c:s copy" "-show_entries packet=pts,dts,duration:stream=index,codec_name,time_base,start_time,duration_ts,duration -of compact" "" "" "-itsoffset -2" null
+
+FATE_MOV_FFMPEG_FFPROBE-$(call TRANSCODE, MOVTEXT SRT, MP4 MOV, SRT_DEMUXER NULL_MUXER SETTS_BSF) += fate-mov-subtitle-long-gap-dts-shift
+fate-mov-subtitle-long-gap-dts-shift: CMD = transcode srt $(SRC_PATH)/tests/mov-subtitle-long-gap.srt mp4 "-map 0:s -c:s mov_text -time_base:s 1:1000000 -bsf:s setts=pts=PTS+100 -movflags +negative_cts_offsets" "-map 0:s -c:s copy" "-show_entries packet=pts,dts,duration:stream=index,codec_name,time_base,start_time,duration_ts,duration -of compact" "" "" "-copyts -itsoffset -1" null
+
+FATE_MOV_FFMPEG_FFPROBE-$(call TRANSCODE, MOVTEXT PCM_S16LE, MP4 MOV, SRT_DEMUXER LAVFI_INDEV ANULLSRC_FILTER AFORMAT_FILTER ASETNSAMPLES_FILTER NULL_MUXER SRT_DECODER PCM_S16$(if $(filter yes,$(HAVE_BIGENDIAN)),BE,LE)_DECODER) += fate-mov-subtitle-audio-fragment
+fate-mov-subtitle-audio-fragment: CMD = transcode srt $(SRC_PATH)/tests/mov-subtitle-audio-fragment.srt mp4 "-map 0:s -map 1:a -c:s mov_text -time_base:s 1:1000000 -c:a pcm_s16le -movflags +empty_moov+default_base_moof -frag_duration 1000000" "-map 0:a -c:a copy" "-select_streams a -show_entries packet=pts,dts,duration -of compact -read_intervals 2147%+4" "-itsoffset 2100 -f lavfi -i anullsrc=r=48000:cl=mono:d=65,aformat=sample_fmts=s16,asetnsamples=n=48000" "-ss 2147" "" null
+
 FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call TRANSCODE, TTML SUBRIP, MP4 MOV, LAVFI_INDEV WRAPPED_AVFRAME_DECODER SMPTEHDBARS_FILTER SRT_DEMUXER MPEG2VIDEO_ENCODER TTML_MUXER DATA_MUXER) += fate-mov-mp4-fragmented-ttml-stpp
 fate-mov-mp4-fragmented-ttml-stpp: CMD = transcode srt $(TARGET_SAMPLES)/sub/SubRip_capability_tester.srt mp4 \
   "-map 1:v -map 0:s \
@@ -537,6 +628,23 @@ FATE_MOV_FFMPEG_SAMPLES-$(call ALLYES, MP4_MUXER IVF_DEMUXER AV1_PARSER EXTRACT_
 fate-mov-av1-cbcs-pipe-initial-moov: CMD = md5pipe -fflags +bitexact -f ivf -i $(TARGET_SAMPLES)/av1/non_uniform_tiling.ivf \
     -map 0:v -c:v copy -fflags +bitexact -frag_duration 50000 -encryption_scheme cenc-aes-cbc \
     -encryption_key 00112233445566778899aabbccddeeff -encryption_kid 00112233445566778899aabbccddeeff -f mp4
+
+# The muxer writes 1:0 for audio. Change the tenc pattern byte at offset
+# 1180 to 0:0 without touching the subsample table or the ciphertext.
+# Check both box prefixes so a changed layout cannot silently bypass the test.
+FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call DEMMUX, MOV, MP4) += fate-mov-aac-cbcs-zero-pattern
+fate-mov-aac-cbcs-zero-pattern: CMD = run_with_patched_temp \
+  "ffmpeg$(PROGSSUF)$(EXESUF) -nostdin -v error -i $(TARGET_SAMPLES)/aac/al04_44.mp4 \
+  -map 0:a -map_metadata -1 -c:a copy -frames:a 3 -fflags +bitexact \
+  -encryption_scheme cenc-aes-cbc -encryption_key 00112233445566778899aabbccddeeff \
+  -encryption_kid 00112233445566778899aabbccddeeff -encryption_iv ffeeddccbbaa99887766554433221100 \
+  -f mp4 -y" \
+  "ffprobe$(PROGSSUF)$(EXESUF) -v error -nofind_stream_info \
+  -decryption_key 00112233445566778899aabbccddeeff \
+  -show_packets -show_data_hash SHA256 -show_entries packet=size,data_hash -of csv=p=0" mp4 \
+  1180 "\\0000" && \
+  od -An -v -tx1 -j 1171 -N 12 "$$tmpfile" | xargs && \
+  od -An -v -tx1 -j 1344 -N 14 "$$tmpfile" | xargs
 
 # Interleave two encrypted tracks in each moof after normalizing omit_tfhd_offset.
 FATE_MOV_FFMPEG_SAMPLES-$(call REMUX, MP4 MOV, AAC_DECODER) += fate-mov-aac-cenc-frag-2tracks
