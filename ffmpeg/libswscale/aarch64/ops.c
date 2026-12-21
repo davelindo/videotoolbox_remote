@@ -24,13 +24,13 @@
 #include "libavutil/avstring.h"
 #include "libavutil/tree.h"
 
-#include "ops_impl_conv.c"
+#include "uops_impl_conv.c"
 
 /**
  * Check that there is no mismatch for the SwsOpExec/SwsOpImpl offset
- * values used by ops_static.
+ * values used by uops_static.
  * NOTE: The check is performed here since this file only ever targets
- *       aarch64, differently from ops_static which may be built on any
+ *       aarch64, differently from uops_static which may be built on any
  *       host.
  */
 static_assert(offsetof_exec_in       == offsetof(SwsOpExec, in),       "SwsOpExec layout mismatch");
@@ -44,29 +44,29 @@ static_assert(alignof_impl           == alignof(SwsOpImpl),            "SwsOpImp
 /*********************************************************************/
 /* Forward-declare exported functions. */
 #define ENTRY(fname, ...) extern void fname(void);
-#include "ops_entries.c"
+#include "uops_entries.c"
 #undef ENTRY
 
 static const struct {
     void (*func)(void);
-    SwsAArch64OpImplParams params;
-} ops_entries[] = {
+    SwsAArch64UOpImplParams params;
+} uops_entries[] = {
 #define ENTRY(fname, ...) { .func = fname, .params = __VA_ARGS__ },
-#include "ops_entries.c"
+#include "uops_entries.c"
 #undef ENTRY
 };
 
 /* Look up the exported function pointer for the given parameters. */
-static SwsFuncPtr aarch64_lookup(const SwsAArch64OpImplParams *p)
+static SwsFuncPtr aarch64_lookup(const SwsAArch64UOpImplParams *p)
 {
-    for (int i = 0; i < FF_ARRAY_ELEMS(ops_entries); i++)
-        if (!memcmp(p, &ops_entries[i].params, sizeof(SwsAArch64OpImplParams)))
-            return ops_entries[i].func;
+    for (int i = 0; i < FF_ARRAY_ELEMS(uops_entries); i++)
+        if (!memcmp(p, &uops_entries[i].params, sizeof(SwsAArch64UOpImplParams)))
+            return uops_entries[i].func;
     return NULL;
 }
 
 /*********************************************************************/
-static int aarch64_setup_linear(const SwsAArch64OpImplParams *p,
+static int aarch64_setup_linear(const SwsAArch64UOpImplParams *p,
                                 const SwsUOp *uop, SwsImplResult *res)
 {
     /**
@@ -84,7 +84,7 @@ static int aarch64_setup_linear(const SwsAArch64OpImplParams *p,
 
     /**
      * Copy non-zero coefficients, packed in sequential order, offset first.
-     * The same order must be followed in asmgen_op_linear().
+     * The same order must be followed in asmgen_uop_linear().
      */
     int i_coeff = 0;
     LOOP_MASK(p, i) {
@@ -114,7 +114,7 @@ static int aarch64_setup_dither(const SwsUOp *uop, SwsImplResult *res)
 }
 
 /*********************************************************************/
-static int aarch64_setup(const SwsUOp *uop, const SwsAArch64OpImplParams *p,
+static int aarch64_setup(const SwsUOp *uop, const SwsAArch64UOpImplParams *p,
                          SwsImplResult *out)
 {
     switch (uop->uop) {
@@ -151,7 +151,6 @@ static int aarch64_setup(const SwsUOp *uop, const SwsAArch64OpImplParams *p,
     case SWS_UOP_SCALE:
         return ff_sws_setup_scalar(&(const SwsImplParams) { .uop = uop }, out);
     case SWS_UOP_LINEAR:
-    case SWS_UOP_LINEAR_FMA:
         return aarch64_setup_linear(p, uop, out);
     case SWS_UOP_DITHER:
         return aarch64_setup_dither(uop, out);
@@ -184,8 +183,8 @@ static int compile_uops_aarch64(SwsContext *ctx, const SwsUOpList *uops,
 
     /* Look up kernel functions. */
     for (int i = 0; i < uops->num_ops; i++) {
-        SwsAArch64OpImplParams params = { 0 };
-        convert_to_aarch64_impl(&uops->ops[i], block_size, &params);
+        SwsAArch64UOpImplParams params = { 0 };
+        convert_to_aarch64_impl(&uops->ops[i], block_size, ctx->flags, &params);
         SwsFuncPtr func = aarch64_lookup(&params);
         if (!func) {
             ret = AVERROR(ENOTSUP);
@@ -234,9 +233,7 @@ static int compile_ops_aarch64(SwsContext *ctx, const SwsOpList *ops,
     if (!uops)
         return AVERROR(ENOMEM);
 
-    SwsUOpFlags flags = SWS_UOP_FLAG_PUNNING | SWS_UOP_FLAG_ADD;
-    if (!(ctx->flags & SWS_BITEXACT))
-        flags |= SWS_UOP_FLAG_FMA;
+    SwsUOpFlags flags = SWS_UOP_FLAG_PUNNING;
     int ret = ff_sws_ops_translate(ctx, ops, flags, uops);
     if (ret < 0)
         goto error;

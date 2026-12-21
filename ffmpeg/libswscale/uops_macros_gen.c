@@ -69,7 +69,6 @@ static void print_params(AVBPrint *bp, const SwsUOp *uop, bool designated)
     switch (uop->uop) {
     case SWS_UOP_READ_PLANAR_FH:
     case SWS_UOP_READ_PLANAR_FV:
-    case SWS_UOP_READ_PLANAR_FV_FMA:
         FMT("par.filter.type", "%s", pixel_types[par->filter.type].full);
         break;
     case SWS_UOP_RW_SHUFFLE:
@@ -102,11 +101,8 @@ static void print_params(AVBPrint *bp, const SwsUOp *uop, bool designated)
         FMT("par.clear.zero", "0x%x", par->clear.zero);
         break;
     case SWS_UOP_LINEAR:
-    case SWS_UOP_LINEAR_FMA:
         FMT("par.lin.one",  "0x%05x", par->lin.one);
         FMT("par.lin.zero", "0x%05x", par->lin.zero);
-        if (uop->uop == SWS_UOP_LINEAR_FMA)
-            FMT("par.lin.exact", "0x%05x", par->lin.exact);
         break;
     case SWS_UOP_DITHER:
         FMT_SUB("par.dither.y_offset", "%u, %u, %u, %u",
@@ -217,27 +213,24 @@ fail:
 
 enum {
     COMMON_FLAGS = SWS_UOP_FLAG_EXPAND_BIT | SWS_UOP_FLAG_READ_PALETTE |
-                   SWS_UOP_FLAG_ADD | SWS_UOP_FLAG_PUNNING,
+                   SWS_UOP_FLAG_PUNNING,
 };
 
 typedef struct Backend {
     const char *name;
     const char *guard; /* include guard for the generated C header */
-    SwsUOpFlags flags[2]; /* all flag combinations used by the backend */
+    SwsUOpFlags flags; /* flags used by the backend */
 } Backend;
 
 static const Backend backends[] = {
     {
         .name  = "c",
         .guard = "SWSCALE_UOPS_MACROS_H",
-        .flags = { COMMON_FLAGS },
+        .flags = COMMON_FLAGS,
     }, {
         .name  = "x86",
         .guard = "SWSCALE_X86_UOPS_MACROS_H",
-        .flags = {
-            COMMON_FLAGS | SWS_UOP_FLAG_PSHUFB,
-            COMMON_FLAGS | SWS_UOP_FLAG_PSHUFB | SWS_UOP_FLAG_FMA, /* FMA3 */
-        },
+        .flags = COMMON_FLAGS | SWS_UOP_FLAG_PSHUFB,
     },
 };
 
@@ -254,13 +247,9 @@ static int register_uops(SwsContext *ctx, const SwsOpList *ops,
                          SwsCompiledOp *out)
 {
     const struct EnumPriv *s = ctx->opaque;
-    for (int i = 0; i < FF_ARRAY_ELEMS(s->backend->flags); i++) {
-        if (!s->backend->flags[i])
-            break;
-        int ret = register_flags(ctx, ops, s->backend->flags[i]);
-        if (ret < 0)
-            return ret;
-    }
+    int ret = register_flags(ctx, ops, s->backend->flags);
+    if (ret < 0)
+        return ret;
 
     *out = (SwsCompiledOp) {0}; /* dummy value, will be immediately freed */
     return 0;
@@ -286,8 +275,6 @@ static int register_all_uops(SwsContext *ctx, void *graph, SwsOpList *ops)
 static const SwsFlags flags_list[] = {
     0,
     SWS_ACCURATE_RND,   /* may insert extra 1x1 dither ops (for accurate rounding) */
-    SWS_BITEXACT,       /* prevents some FMA optimizations */
-    SWS_ACCURATE_RND | SWS_BITEXACT,
 };
 
 /* Limit the range of av_tree_enumerate() to only matching uop and type */

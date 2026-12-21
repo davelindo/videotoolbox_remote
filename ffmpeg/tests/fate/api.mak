@@ -11,6 +11,11 @@ FATE_API-$(CONFIG_AMR_PARSER) += fate-api-amr-parser
 fate-api-amr-parser: $(APITESTSDIR)/api-amr-parser-test$(EXESUF)
 fate-api-amr-parser: CMD = run $(APITESTSDIR)/api-amr-parser-test$(EXESUF)
 
+FATE_API-$(CONFIG_DRA_PARSER) += fate-api-dra-parser
+fate-api-dra-parser: $(APITESTSDIR)/api-dra-parser-test$(EXESUF)
+fate-api-dra-parser: CMD = run $(APITESTSDIR)/api-dra-parser-test$(EXESUF)
+fate-api-dra-parser: CMP = null
+
 FATE_API-$(call ALLYES, LIBASTCENC_ENCODER LIBASTCENC_DECODER) += fate-api-astc-profile
 fate-api-astc-profile: $(APITESTSDIR)/api-astc-profile-test$(EXESUF)
 fate-api-astc-profile: CMD = run $(APITESTSDIR)/api-astc-profile-test$(EXESUF)
@@ -79,6 +84,33 @@ fate-api-h264-flush: CMD = run $(APITESTSDIR)/api-h264-flush-test$(EXESUF) $(if 
                               $(TARGET_SAMPLES)/h264/reference-b-reorder.h264 \
                               $(TARGET_SAMPLES)/h264-conformance/MR7_BT_B.h264
 
+FATE_API_SAMPLES-$(call DEMDEC, ASF, WMAV2) += fate-api-skip-samples-wmav2 fate-api-wmav2-skip-drain
+fate-api-wmav2-skip-drain: $(APITESTSDIR)/api-skip-samples-test$(EXESUF)
+fate-api-wmav2-skip-drain: CMD = run $(APITESTSDIR)/api-skip-samples-test$(EXESUF) skip-drain $(TARGET_SAMPLES)/wmav2/wma2-22050-stereo.wma
+fate-api-wmav2-skip-drain: CMP = oneline
+fate-api-wmav2-skip-drain: REF = held 1024+412 manual held 1024+512 skip 100
+
+FATE_API_SAMPLES-$(call DEMDEC, XWMA, WMAV2) += fate-api-wmav2-skip-next
+fate-api-wmav2-skip-next: $(APITESTSDIR)/api-skip-samples-test$(EXESUF)
+fate-api-wmav2-skip-next: CMD = run $(APITESTSDIR)/api-skip-samples-test$(EXESUF) skip-next $(TARGET_SAMPLES)/xwma/ergon.xwma
+fate-api-wmav2-skip-next: CMP = oneline
+fate-api-wmav2-skip-next: REF = held 3008+5596 manual held 3008+5696 skip 100 batched 3008 skip 0 5596 skip 0 batched manual 3008 skip 0 5696 skip 100
+
+fate-api-skip-samples-wmav2: $(APITESTSDIR)/api-skip-samples-test$(EXESUF)
+fate-api-skip-samples-wmav2: CMD = run $(APITESTSDIR)/api-skip-samples-test$(EXESUF) empty $(TARGET_SAMPLES)/wmav2/wma2-8000-mono.wma
+fate-api-skip-samples-wmav2: CMP = oneline
+fate-api-skip-samples-wmav2: REF = first 2560 empty 0 after flush 0 recovery 1536 flagged resumed 128 trimmed 1500 tail 512+448 manual 1664 trim 388 coded 1536+448 overlap 2560+64 drain 128 damaged drain 128
+
+FATE_API_SAMPLES-$(call DEMDEC, ASF, WMAPRO) += fate-api-wmapro-recovery-pts
+fate-api-wmapro-recovery-pts: $(APITESTSDIR)/api-skip-samples-test$(EXESUF)
+fate-api-wmapro-recovery-pts: CMD = run $(APITESTSDIR)/api-skip-samples-test$(EXESUF) recovery-pts $(TARGET_SAMPLES)/wmapro/Classical_96_24_6_Q75_2_13_cut.wma
+fate-api-wmapro-recovery-pts: CMP = oneline
+fate-api-wmapro-recovery-pts: REF = seek pts 256 resumed pts 426
+
+FATE_API_SAMPLES-$(call DEMDEC, ASF, WMALOSSLESS) += fate-api-skip-samples-wmalossless
+fate-api-skip-samples-wmalossless: $(APITESTSDIR)/api-skip-samples-test$(EXESUF)
+fate-api-skip-samples-wmalossless: CMD = run $(APITESTSDIR)/api-skip-samples-test$(EXESUF) wmalossless $(TARGET_SAMPLES)/lossless-audio/g2_24bit.wma
+
 FATE_API_SAMPLES-$(call DEMDEC, H264, H264) += fate-api-h264-slice
 fate-api-h264-slice: $(APITESTSDIR)/api-h264-slice-test$(EXESUF)
 fate-api-h264-slice: CMD = run $(APITESTSDIR)/api-h264-slice-test$(EXESUF) 2 $(TARGET_SAMPLES)/h264/crew_cif.nal
@@ -89,6 +121,10 @@ fate-lavf-flv: KEEP_FILES ?= 1
 fate-lavf-flv: CMP =
 fate-api-seek: CMD = run $(APITESTSDIR)/api-seek-test$(EXESUF) $(TARGET_PATH)/tests/data/lavf/lavf.flv 0 720
 fate-api-seek: CMP = null
+
+FATE_API-$(CONFIG_MPEGTS_MUXER) += fate-api-mpegts-dra
+fate-api-mpegts-dra: $(APITESTSDIR)/api-mpegts-dra-test$(EXESUF)
+fate-api-mpegts-dra: CMD = run $(APITESTSDIR)/api-mpegts-dra-test$(EXESUF)
 
 FATE_API-$(call ALLYES, MP4_MUXER ISMV_MUXER) += fate-api-movenc
 fate-api-movenc: $(APITESTSDIR)/api-movenc-test$(EXESUF)

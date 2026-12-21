@@ -546,7 +546,16 @@ static int query_formats(const AVFilterContext *ctx,
     return 0;
 }
 
-static int scale_eval_dimensions(AVFilterContext *ctx)
+/* 0 selects the input size */
+static int eval_to_dim(double res, int in_dim, int *dim)
+{
+    if (!(res >= INT_MIN && res <= INT_MAX))
+        return AVERROR(EINVAL);
+    *dim = (int) res == 0 ? in_dim : (int) res;
+    return 0;
+}
+
+static int scale_eval_dimensions(AVFilterContext *ctx, int *out_w, int *out_h)
 {
     ScaleContext *scale = ctx->priv;
     const char scale2ref = IS_SCALE2REF(ctx);
@@ -606,26 +615,26 @@ static int scale_eval_dimensions(AVFilterContext *ctx)
     }
 
     res = av_expr_eval(scale->w_pexpr, scale->var_values, NULL);
-    eval_w = scale->var_values[VAR_OUT_W] = scale->var_values[VAR_OW] = (int) res == 0 ? inlink->w : (int) res;
+    /* the width may depend on oh, which is not known yet */
+    if (eval_to_dim(res, inlink->w, &eval_w) >= 0)
+        scale->var_values[VAR_OUT_W] = scale->var_values[VAR_OW] = eval_w;
 
     res = av_expr_eval(scale->h_pexpr, scale->var_values, NULL);
-    if (isnan(res)) {
+    if ((ret = eval_to_dim(res, inlink->h, &eval_h)) < 0) {
         expr = scale->h_expr;
-        ret = AVERROR(EINVAL);
         goto fail;
     }
-    eval_h = scale->var_values[VAR_OUT_H] = scale->var_values[VAR_OH] = (int) res == 0 ? inlink->h : (int) res;
+    scale->var_values[VAR_OUT_H] = scale->var_values[VAR_OH] = eval_h;
 
     res = av_expr_eval(scale->w_pexpr, scale->var_values, NULL);
-    if (isnan(res)) {
+    if ((ret = eval_to_dim(res, inlink->w, &eval_w)) < 0) {
         expr = scale->w_expr;
-        ret = AVERROR(EINVAL);
         goto fail;
     }
-    eval_w = scale->var_values[VAR_OUT_W] = scale->var_values[VAR_OW] = (int) res == 0 ? inlink->w : (int) res;
+    scale->var_values[VAR_OUT_W] = scale->var_values[VAR_OW] = eval_w;
 
-    scale->w = eval_w;
-    scale->h = eval_h;
+    *out_w = eval_w;
+    *out_h = eval_h;
 
     return 0;
 
@@ -645,24 +654,30 @@ static int config_props(AVFilterLink *outlink)
     ScaleContext *scale = ctx->priv;
     uint8_t *flags_val = NULL;
     double w_adj = 1.0;
+    int eval_w, eval_h, w, h;
     int ret;
 
-    if ((ret = scale_eval_dimensions(ctx)) < 0)
+    if ((ret = scale_eval_dimensions(ctx, &eval_w, &eval_h)) < 0)
         goto fail;
 
-    outlink->w = scale->w;
-    outlink->h = scale->h;
+    w = eval_w;
+    h = eval_h;
 
     if (scale->reset_sar)
         w_adj = IS_SCALE2REF(ctx) ? scale->var_values[VAR_S2R_MAIN_SAR] :
                                     scale->var_values[VAR_SAR];
 
-    ret = ff_scale_adjust_dimensions(inlink, &outlink->w, &outlink->h,
+    ret = ff_scale_adjust_dimensions(inlink, &w, &h,
                                scale->force_original_aspect_ratio,
                                scale->force_divisible_by, w_adj);
 
     if (ret < 0)
         goto fail;
+
+    scale->w   = eval_w;
+    scale->h   = eval_h;
+    outlink->w = w;
+    outlink->h = h;
 
     if (outlink->w > INT_MAX ||
         outlink->h > INT_MAX ||
@@ -701,33 +716,39 @@ static int config_props(AVFilterLink *outlink)
                                            AV_SIDE_DATA_PROP_COLOR_DEPENDENT);
     }
 
-    if (!IS_SCALE2REF(ctx)) {
-        ff_framesync_uninit(&scale->fs);
-        ret = ff_framesync_init(&scale->fs, ctx, ctx->nb_inputs);
-        if (ret < 0)
-            return ret;
-        scale->fs.on_event        = do_scale;
-        scale->fs.in[0].time_base = ctx->inputs[0]->time_base;
-        scale->fs.in[0].sync      = 1;
-        scale->fs.in[0].before    = EXT_STOP;
-        scale->fs.in[0].after     = EXT_STOP;
-        if (scale->uses_ref) {
-            av_assert0(ctx->nb_inputs == 2);
-            scale->fs.in[1].time_base = ctx->inputs[1]->time_base;
-            scale->fs.in[1].sync      = 0;
-            scale->fs.in[1].before    = EXT_NULL;
-            scale->fs.in[1].after     = EXT_INFINITY;
-        }
-
-        ret = ff_framesync_configure(&scale->fs);
-        if (ret < 0)
-            return ret;
-    }
-
     return 0;
 
 fail:
     return ret;
+}
+
+static int config_output(AVFilterLink *outlink)
+{
+    AVFilterContext *ctx = outlink->src;
+    ScaleContext *scale = ctx->priv;
+    int ret;
+
+    if ((ret = config_props(outlink)) < 0)
+        return ret;
+
+    ff_framesync_uninit(&scale->fs);
+    ret = ff_framesync_init(&scale->fs, ctx, ctx->nb_inputs);
+    if (ret < 0)
+        return ret;
+    scale->fs.on_event        = do_scale;
+    scale->fs.in[0].time_base = ctx->inputs[0]->time_base;
+    scale->fs.in[0].sync      = 1;
+    scale->fs.in[0].before    = EXT_STOP;
+    scale->fs.in[0].after     = EXT_STOP;
+    if (scale->uses_ref) {
+        av_assert0(ctx->nb_inputs == 2);
+        scale->fs.in[1].time_base = ctx->inputs[1]->time_base;
+        scale->fs.in[1].sync      = 0;
+        scale->fs.in[1].before    = EXT_NULL;
+        scale->fs.in[1].after     = EXT_INFINITY;
+    }
+
+    return ff_framesync_configure(&scale->fs);
 }
 
 static int config_props_ref(AVFilterLink *outlink)
@@ -789,8 +810,8 @@ static int scale_frame(AVFilterLink *link, AVFrame **frame_in,
         if (scale->eval_mode == EVAL_MODE_FRAME &&
             !frame_changed &&
             !IS_SCALE2REF(ctx) &&
-            !(vars_w[VAR_N] || vars_w[VAR_T]) &&
-            !(vars_h[VAR_N] || vars_h[VAR_T]) &&
+            !(vars_w[VAR_N] || vars_w[VAR_T] || vars_w[VAR_REF_N] || vars_w[VAR_REF_T]) &&
+            !(vars_h[VAR_N] || vars_h[VAR_T] || vars_h[VAR_REF_N] || vars_h[VAR_REF_T]) &&
             scale->w && scale->h)
             goto scale;
 
@@ -962,7 +983,7 @@ static int do_scale(FFFrameSync *fs)
 
         if (scale->eval_mode == EVAL_MODE_FRAME) {
             scale->var_values[VAR_REF_N] = rl->frame_count_out;
-            scale->var_values[VAR_REF_T] = TS2T(ref->pts, reflink->time_base);
+            scale->var_values[VAR_REF_T] = TS2T(ref->pts, fs->time_base);
         }
     }
 
@@ -1203,7 +1224,7 @@ static const AVFilterPad avfilter_vf_scale_outputs[] = {
     {
         .name         = "default",
         .type         = AVMEDIA_TYPE_VIDEO,
-        .config_props = config_props,
+        .config_props = config_output,
     },
 };
 

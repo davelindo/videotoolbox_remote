@@ -196,8 +196,12 @@ struct DNNModule {
     DNNModel *(*load_model)(DnnContext *ctx, DNNFunctionType func_type, AVFilterContext *filter_ctx);
     // Executes model with specified input and output. Returns the error code otherwise.
     int (*execute_model)(const DNNModel *model, DNNExecBaseParams *exec_params);
-    // Retrieve inference result.
-    DNNAsyncStatusType (*get_result)(const DNNModel *model, AVFrame **in, AVFrame **out);
+    // Retrieve inference result. status, if non-NULL, receives the
+    // negative AVERROR stored on the task when DAST_FAIL is returned
+    // (i.e. inference completed but frame/detect/classify
+    // post-processing or reading the inference output failed); the
+    // frames are then released and *in and *out are set to NULL.
+    DNNAsyncStatusType (*get_result)(const DNNModel *model, AVFrame **in, AVFrame **out, int *status);
     // Flush all the pending tasks.
     int (*flush)(const DNNModel *model);
     // Frees memory allocated for model.
