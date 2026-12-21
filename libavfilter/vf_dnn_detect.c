@@ -392,7 +392,7 @@ static int dnn_detect_fill_side_data(AVFrame *frame, AVFilterContext *filter_ctx
     header = av_detection_bbox_create_side_data(frame, nb_bboxes);
     if (!header) {
         av_log(filter_ctx, AV_LOG_ERROR, "failed to create side data with %d bounding boxes\n", nb_bboxes);
-         return -1;
+        return AVERROR(ENOMEM);
      }
     av_strlcpy(header->source, ctx->dnnctx.model_filename, sizeof(header->source));
 
@@ -551,7 +551,7 @@ static int dnn_detect_post_proc_ssd(AVFrame *frame, DNNData *output, int nb_outp
     header = av_detection_bbox_create_side_data(frame, nb_bboxes);
     if (!header) {
         av_log(filter_ctx, AV_LOG_ERROR, "failed to create side data with %d bounding boxes\n", nb_bboxes);
-        return -1;
+        return AVERROR(ENOMEM);
     }
 
     av_strlcpy(header->source, ctx->dnnctx.model_filename, sizeof(header->source));
@@ -618,7 +618,7 @@ static int dnn_detect_post_proc_anchored(AVFrame *frame, DNNData *output, int nb
     sd = av_frame_get_side_data(frame, AV_FRAME_DATA_DETECTION_BBOXES);
     if (sd) {
         av_log(filter_ctx, AV_LOG_ERROR, "already have bounding boxes in side data.\n");
-        return -1;
+        return AVERROR(EINVAL);
     }
 
     switch (ctx->model_type) {
@@ -661,7 +661,7 @@ static int dnn_detect_post_proc_tf(AVFrame *frame, DNNData *output, AVFilterCont
     sd = av_frame_get_side_data(frame, AV_FRAME_DATA_DETECTION_BBOXES);
     if (sd) {
         av_log(filter_ctx, AV_LOG_ERROR, "already have dnn bounding boxes in side data.\n");
-        return -1;
+        return AVERROR(EINVAL);
     }
 
     for (int i = 0; i < proposal_count; ++i) {
@@ -678,7 +678,7 @@ static int dnn_detect_post_proc_tf(AVFrame *frame, DNNData *output, AVFilterCont
     header = av_detection_bbox_create_side_data(frame, nb_bboxes);
     if (!header) {
         av_log(filter_ctx, AV_LOG_ERROR, "failed to create side data with %d bounding boxes\n", nb_bboxes);
-        return -1;
+        return AVERROR(ENOMEM);
     }
 
     av_strlcpy(header->source, ctx->dnnctx.model_filename, sizeof(header->source));
@@ -876,13 +876,20 @@ static int dnn_detect_flush_frame(AVFilterLink *outlink, int64_t pts, int64_t *o
 
     ret = ff_dnn_flush(&ctx->dnnctx);
     if (ret != 0) {
-        return -1;
+        return ret;
     }
 
     do {
         AVFrame *in_frame = NULL;
         AVFrame *out_frame = NULL;
-        async_state = ff_dnn_get_result(&ctx->dnnctx, &in_frame, &out_frame);
+        int proc_status = 0;
+        async_state = ff_dnn_get_result(&ctx->dnnctx, &in_frame, &out_frame, &proc_status);
+        if (async_state == DAST_FAIL) {
+            av_log(ctx, AV_LOG_ERROR,
+                   "DNN post-processing of inference output failed while flushing: %s\n",
+                   av_err2str(proc_status));
+            return proc_status < 0 ? proc_status : AVERROR_EXTERNAL;
+        }
         if (async_state == DAST_SUCCESS) {
             ret = ff_filter_frame(outlink, in_frame);
             if (ret < 0)
@@ -925,7 +932,14 @@ static int dnn_detect_activate(AVFilterContext *filter_ctx)
     do {
         AVFrame *in_frame = NULL;
         AVFrame *out_frame = NULL;
-        async_state = ff_dnn_get_result(&ctx->dnnctx, &in_frame, &out_frame);
+        int proc_status = 0;
+        async_state = ff_dnn_get_result(&ctx->dnnctx, &in_frame, &out_frame, &proc_status);
+        if (async_state == DAST_FAIL) {
+            av_log(ctx, AV_LOG_ERROR,
+                   "DNN post-processing of inference output failed: %s\n",
+                   av_err2str(proc_status));
+            return proc_status < 0 ? proc_status : AVERROR_EXTERNAL;
+        }
         if (async_state == DAST_SUCCESS) {
             ret = ff_filter_frame(outlink, in_frame);
             if (ret < 0)

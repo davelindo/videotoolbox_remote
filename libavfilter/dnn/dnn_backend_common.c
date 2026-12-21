@@ -63,8 +63,25 @@ int ff_dnn_fill_task(TaskItem *task, DNNExecBaseParams *exec_params, void *backe
     task->model = backend_model;
     task->nb_output = exec_params->nb_output;
     task->output_names = exec_params->output_names;
+    task->status = 0;
 
     return 0;
+}
+
+/**
+ * Protects TaskItem.inference_done and TaskItem.status, which completion
+ * callbacks update from inference threads and ff_dnn_get_result_common()
+ * reads from the filter thread. It is only held for those accesses.
+ */
+static AVMutex task_completion_lock = AV_MUTEX_INITIALIZER;
+
+void ff_dnn_complete_lltask(TaskItem *task, int status)
+{
+    ff_mutex_lock(&task_completion_lock);
+    if (status < 0 && task->status >= 0)
+        task->status = status;
+    task->inference_done++;
+    ff_mutex_unlock(&task_completion_lock);
 }
 
 /**
@@ -139,21 +156,47 @@ int ff_dnn_start_inference_async(void *ctx, DNNAsyncExecModule *async_module)
     return 0;
 }
 
-DNNAsyncStatusType ff_dnn_get_result_common(Queue *task_queue, AVFrame **in, AVFrame **out)
+DNNAsyncStatusType ff_dnn_get_result_common(Queue *task_queue, AVFrame **in, AVFrame **out, int *status)
 {
     TaskItem *task = ff_queue_peek_front(task_queue);
+    int done, task_status;
 
     if (!task) {
         return DAST_EMPTY_QUEUE;
     }
 
-    if (task->inference_done != task->inference_todo) {
+    ff_mutex_lock(&task_completion_lock);
+    done = task->inference_done == task->inference_todo;
+    task_status = task->status;
+    ff_mutex_unlock(&task_completion_lock);
+    if (!done) {
         return DAST_NOT_READY;
+    }
+
+    ff_queue_pop_front(task_queue);
+
+    if (task_status < 0) {
+        // Frame/detect/classify post-processing or reading the inference
+        // output failed, so out_frame was not validly written, or
+        // in_frame lacks the analytics side data it should carry.
+        // Neither is handed back as a result; release both frames here
+        // since the caller has no valid pointer to free them through
+        // once DAST_FAIL is returned. vf_sr passes the same frame as
+        // input and output, so free it only once then.
+        if (status)
+            *status = task_status;
+        if (task->out_frame == task->in_frame)
+            task->out_frame = NULL;
+        av_frame_free(&task->in_frame);
+        av_frame_free(&task->out_frame);
+        *in = NULL;
+        *out = NULL;
+        av_freep(&task);
+        return DAST_FAIL;
     }
 
     *in = task->in_frame;
     *out = task->out_frame;
-    ff_queue_pop_front(task_queue);
     av_freep(&task);
 
     return DAST_SUCCESS;

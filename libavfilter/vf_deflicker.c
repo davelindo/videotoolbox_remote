@@ -18,6 +18,8 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
+#include <float.h>
+
 #include "libavutil/imgutils.h"
 #include "libavutil/mem.h"
 #include "libavutil/opt.h"
@@ -220,15 +222,18 @@ static void get_am_factor(AVFilterContext *ctx, float *f)
 static void get_gm_factor(AVFilterContext *ctx, float *f)
 {
     DeflickerContext *s = ctx->priv;
+    double sum = 0.0;
     int y;
 
-    *f = 1;
-
+    // the product of the luminances overflows a float
     for (y = 0; y < s->size; y++) {
-        *f *= s->luminance[y];
+        // a zero makes the mean zero, do not take its log
+        if (s->luminance[y] == 0.f)
+            break;
+        sum += log(s->luminance[y]);
     }
 
-    *f = pow(*f, 1.0f / s->size);
+    *f = y < s->size ? 0.f : exp(sum / s->size);
     *f /= s->luminance[0];
 }
 
@@ -282,16 +287,24 @@ static void get_cm_factor(AVFilterContext *ctx, float *f)
 static void get_pm_factor(AVFilterContext *ctx, float *f)
 {
     DeflickerContext *s = ctx->priv;
+    // skip negligible ratios to stay clear of underflow
+    const double min = pow(DBL_MIN, 0.5 / s->size);
+    float max = 0.0f;
+    double sum = 0.0;
     int y;
 
-    *f = 0.0f;
+    for (y = 0; y < s->size; y++)
+        max = FFMAX(max, s->luminance[y]);
 
-    for (y = 0; y < s->size; y++) {
-        *f += powf(s->luminance[y], s->size);
+    // scale by the maximum so the powers cannot overflow
+    for (y = 0; max > 0.0f && y < s->size; y++) {
+        const double ratio = s->luminance[y] / max;
+
+        if (ratio > min)
+            sum += pow(ratio, s->size);
     }
 
-    *f /= s->size;
-    *f  = powf(*f, 1.0f / s->size);
+    *f = max * pow(sum / s->size, 1.0 / s->size);
     *f /= s->luminance[0];
 }
 
@@ -375,7 +388,11 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *buf)
         return AVERROR(ENOMEM);
     }
 
-    s->get_factor(ctx, &f);
+    // a black frame stays black with any factor
+    if (s->luminance[0] > 0.f)
+        s->get_factor(ctx, &f);
+    else
+        f = 1.f;
     if (!s->bypass)
         s->deflicker(ctx, in->data[0], in->linesize[0], out->data[0], out->linesize[0],
                      outlink->w, outlink->h, av_clipf(f, 0, (1 << s->depth) - 1));
@@ -424,7 +441,7 @@ static int request_frame(AVFilterLink *outlink)
         if (!buf)
             return AVERROR(ENOMEM);
 
-        if (!s->eof && s->mode == MEDIAN) {
+        if (!s->eof) {
             // the window never filled, repeat the last frame like the drain does
             for (int i = s->available; i < s->size; i++)
                 s->luminance[i] = s->luminance[s->available - 1];

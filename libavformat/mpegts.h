@@ -28,6 +28,8 @@
 #define TS_DVHS_PACKET_SIZE 192
 #define TS_PACKET_SIZE 188
 #define TS_MAX_PACKET_SIZE 204
+/* Payload of a TS packet without an adaptation field. */
+#define TS_PAYLOAD_SIZE (TS_PACKET_SIZE - 4)
 
 #define NB_PID_MAX 8192
 #define USUAL_SECTION_SIZE 1024 /* except EIT which is limited to 4096 */
@@ -230,6 +232,9 @@ https://developer.apple.com/library/archive/documentation/AudioVideo/Conceptual/
    ETSI EN 300 468 Table 109: Possible locations of extended descriptors */
 #define SUPPLEMENTARY_AUDIO_DESCRIPTOR 0x06
 #define AC4_DESCRIPTOR 0x15
+
+/* GB/T 22726-2008, Annex C */
+#define DRA_AUDIO_DESCRIPTOR 0xa0
 
 /** see "Dolby Vision Streams Within the MPEG-2 Transport Stream Format"
 https://professional.dolby.com/siteassets/content-creation/dolby-vision-for-content-creators/dolby-vision-bitstreams-in-mpeg-2-transport-stream-multiplex-v1.2.pdf */

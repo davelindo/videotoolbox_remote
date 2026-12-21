@@ -72,13 +72,14 @@ static int dnn_classify_post_proc(AVFrame *frame, DNNData *output, uint32_t bbox
     AVFrameSideData *sd;
     int output_size = output->dims[3] * output->dims[2] * output->dims[1];
     if (output_size <= 0) {
-        return -1;
+        av_log(filter_ctx, AV_LOG_ERROR, "Model output has no class scores.\n");
+        return AVERROR_INVALIDDATA;
     }
 
     sd = av_frame_get_side_data(frame, AV_FRAME_DATA_DETECTION_BBOXES);
     if (!sd) {
         av_log(filter_ctx, AV_LOG_ERROR, "Cannot get side data in dnn_classify_post_proc\n");
-        return -1;
+        return AVERROR(EINVAL);
     }
     header = (AVDetectionBBoxHeader *)sd->data;
 
@@ -213,13 +214,20 @@ static int dnn_classify_flush_frame(AVFilterLink *outlink, int64_t pts, int64_t 
 
     ret = ff_dnn_flush(&ctx->dnnctx);
     if (ret != 0) {
-        return -1;
+        return ret;
     }
 
     do {
         AVFrame *in_frame = NULL;
         AVFrame *out_frame = NULL;
-        async_state = ff_dnn_get_result(&ctx->dnnctx, &in_frame, &out_frame);
+        int proc_status = 0;
+        async_state = ff_dnn_get_result(&ctx->dnnctx, &in_frame, &out_frame, &proc_status);
+        if (async_state == DAST_FAIL) {
+            av_log(ctx, AV_LOG_ERROR,
+                   "DNN post-processing of inference output failed while flushing: %s\n",
+                   av_err2str(proc_status));
+            return proc_status < 0 ? proc_status : AVERROR_EXTERNAL;
+        }
         if (async_state == DAST_SUCCESS) {
             ret = ff_filter_frame(outlink, in_frame);
             if (ret < 0)
@@ -262,7 +270,14 @@ static int dnn_classify_activate(AVFilterContext *filter_ctx)
     do {
         AVFrame *in_frame = NULL;
         AVFrame *out_frame = NULL;
-        async_state = ff_dnn_get_result(&ctx->dnnctx, &in_frame, &out_frame);
+        int proc_status = 0;
+        async_state = ff_dnn_get_result(&ctx->dnnctx, &in_frame, &out_frame, &proc_status);
+        if (async_state == DAST_FAIL) {
+            av_log(ctx, AV_LOG_ERROR,
+                   "DNN post-processing of inference output failed: %s\n",
+                   av_err2str(proc_status));
+            return proc_status < 0 ? proc_status : AVERROR_EXTERNAL;
+        }
         if (async_state == DAST_SUCCESS) {
             ret = ff_filter_frame(outlink, in_frame);
             if (ret < 0)
