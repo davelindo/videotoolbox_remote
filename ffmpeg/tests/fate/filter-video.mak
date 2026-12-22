@@ -346,6 +346,37 @@ FATE_FILTER_VSYNTH_PGMYUV-$(CONFIG_VSTACK_FILTER) += fate-filter-vstack
 fate-filter-vstack: tests/data/filtergraphs/vstack
 fate-filter-vstack: CMD = framecrc -c:v pgmyuv -i $(SRC) -c:v pgmyuv -i $(SRC) -/filter_complex $(TARGET_PATH)/tests/data/filtergraphs/vstack
 
+# odd sizes in 4:2:0, the right and bottom inputs end at the frame edge in
+# chroma; grid, layout and hstack/vstack give the same frames
+XSTACK_SRC = testsrc2=s=128x14:r=5:d=0.4,format=yuv420p,crop=127:13:0:0:exact=1[a];testsrc2=s=130x14:r=5:d=0.4,format=yuv420p,crop=129:13:1:1:exact=1[b];testsrc2=s=200x10:r=5:d=0.4,format=yuv420p,crop=200:9:0:1:exact=1[c];testsrc2=s=56x10:r=5:d=0.4,format=yuv420p,crop=56:9:0:0:exact=1[d]
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FORMAT CROP XSTACK) += fate-filter-xstack-grid fate-filter-xstack-layout
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FORMAT CROP HSTACK VSTACK) += fate-filter-xstack-hvstack
+fate-filter-xstack-grid:    CMD = framecrc -lavfi "$(XSTACK_SRC);[a][b][c][d]xstack=grid=2x2"
+fate-filter-xstack-layout:  CMD = framecrc -lavfi "$(XSTACK_SRC);[a][b][c][d]xstack=inputs=4:layout=0_0|w0_0|0_h0|w2_h1"
+fate-filter-xstack-hvstack: CMD = framecrc -lavfi "$(XSTACK_SRC);[a][b]hstack[t];[c][d]hstack[u];[t][u]vstack"
+fate-filter-xstack-layout fate-filter-xstack-hvstack: REF = $(SRC_PATH)/tests/ref/fate/filter-xstack-grid
+
+# the middle input has an odd y and height and is copied after the bottom
+# one, so its chroma must stop where the chroma of the bottom one starts
+XSTACK_ROWS_SRC = testsrc2=s=48x32:r=5:d=0.4,format=yuv420p,crop=48:10:0:4[a];testsrc2=s=48x32:r=5:d=0.4,format=yuv420p,crop=48:9:0:3:exact=1[b];testsrc2=s=48x32:r=5:d=0.4,format=yuv420p,crop=48:13:0:0:exact=1[c]
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FORMAT CROP XSTACK) += fate-filter-xstack-rows
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FORMAT CROP VSTACK) += fate-filter-xstack-rows-vstack
+fate-filter-xstack-rows:        CMD = framecrc -lavfi "$(XSTACK_ROWS_SRC);[a][b][c]xstack=inputs=3:layout=0_h1+h2|0_h2|0_0"
+fate-filter-xstack-rows-vstack: CMD = framecrc -lavfi "$(XSTACK_ROWS_SRC);[c][b][a]vstack=inputs=3"
+fate-filter-xstack-rows-vstack: REF = $(SRC_PATH)/tests/ref/fate/filter-xstack-rows
+
+# fill paints the area above and below the second input
+XSTACK_FILL_SRC = testsrc2=s=48x32:r=5:d=0.4,format=yuv420p,crop=15:14:0:0:exact=1[a];testsrc2=s=48x32:r=5:d=0.4,format=yuv420p,crop=8:8:4:4[b]
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FORMAT CROP XSTACK) += fate-filter-xstack-fill
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FORMAT CROP PAD HSTACK) += fate-filter-xstack-fill-pad
+fate-filter-xstack-fill:     CMD = framecrc -lavfi "$(XSTACK_FILL_SRC);[a][b]xstack=layout=0_0|w0_4:fill=red"
+fate-filter-xstack-fill-pad: CMD = framecrc -lavfi "$(XSTACK_FILL_SRC);[b]pad=8:14:0:4:red[p];[a][p]hstack"
+fate-filter-xstack-fill-pad: REF = $(SRC_PATH)/tests/ref/fate/filter-xstack-fill
+
+# shortest stops after the 2 frames of the first input
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FORMAT CROP XSTACK) += fate-filter-xstack-shortest
+fate-filter-xstack-shortest: CMD = framecrc -lavfi "testsrc2=s=48x32:r=5:d=0.4,format=yuv420p,crop=16:16:0:0[a];testsrc2=s=48x32:r=5:d=1,format=yuv420p,crop=16:16:0:0[b];[a][b]xstack=layout=0_0|w0_0:shortest=1"
+
 FATE_FILTER_OVERLAY-$(call FILTERDEMDEC, SCALE OVERLAY, IMAGE2, PGMYUV) += fate-filter-overlay
 fate-filter-overlay: CMD = framecrc -c:v pgmyuv -i $(SRC) -c:v pgmyuv -i $(SRC) -/filter_complex $(FILTERGRAPH)
 
@@ -383,7 +414,26 @@ fate-filter-overlay_rgba_rgba:       FILTER = "format=rgba[over];color=black:128
 fate-filter-overlay_gbrap_gbrap:     FILTER = "scale,format=gbrap[over];color=black:128x128,format=gbrap[main];[main][over]overlay=format=gbrp"
 
 FATE_FILTER_SAMPLES-yes += $(FATE_FILTER_OVERLAY_SAMPLES-yes) $(FATE_FILTER_OVERLAY_ALPHA)
-fate-filter-overlays: $(FATE_FILTER_OVERLAY) $(FATE_FILTER_OVERLAY_ALPHA)
+
+# The first letter describes the main input and the second the overlay.
+# s=straight, p=premultiplied. We premultiply in 4:4:4 before subsampling.
+FATE_OVERLAY_s = format=yuva444p:alpha_modes=straight
+FATE_OVERLAY_p = $(FATE_OVERLAY_s),premultiply=inplace=1
+FATE_OVERLAY_INPUT = $(FATE_OVERLAY_$(1)),scale=flags=accurate_rnd+bitexact,format=yuva420p
+FATE_OVERLAY_MAIN = gradients=s=127x97:r=5:d=1:seed=9:speed=0:c0=0x19dddd19:c1=0xe54444e5,scale=flags=accurate_rnd+bitexact,$(call FATE_OVERLAY_INPUT,$(1))
+FATE_OVERLAY_OVER = testsrc2=s=83x71:alpha=96:r=5:d=1,$(call FATE_OVERLAY_INPUT,$(1))
+FATE_OVERLAY_CMD = framecrc -lavfi \
+    "$(call FATE_OVERLAY_MAIN,$(1))[main];$(call FATE_OVERLAY_OVER,$(2))[over];[main][over]overlay=x=18:y=-4:format=yuv420:alpha=$(if $(filter p,$(2)),premultiplied,straight)"
+
+FATE_FILTER_OVERLAY_SYNTH-$(call FILTERFRAMECRC, GRADIENTS TESTSRC2 FORMAT SCALE OVERLAY) += fate-filter-overlay-ss
+FATE_FILTER_OVERLAY_SYNTH-$(call FILTERFRAMECRC, GRADIENTS TESTSRC2 FORMAT SCALE OVERLAY PREMULTIPLY) += $(addprefix fate-filter-overlay-, sp ps pp)
+fate-filter-overlay-ss: CMD = $(call FATE_OVERLAY_CMD,s,s)
+fate-filter-overlay-sp: CMD = $(call FATE_OVERLAY_CMD,s,p)
+fate-filter-overlay-ps: CMD = $(call FATE_OVERLAY_CMD,p,s)
+fate-filter-overlay-pp: CMD = $(call FATE_OVERLAY_CMD,p,p)
+
+FATE_FILTER-yes += $(FATE_FILTER_OVERLAY_SYNTH-yes)
+fate-filter-overlays: $(FATE_FILTER_OVERLAY) $(FATE_FILTER_OVERLAY_ALPHA) $(FATE_FILTER_OVERLAY_SYNTH-yes)
 
 # framesync options through overlay, the second input covers the main one
 # so each output frame is a frame of one of the two inputs
@@ -805,6 +855,23 @@ fate-filter-despill-green-rgba: CMD = framecrc -lavfi "$(call FATE_TSRC2,rgba),d
 
 FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT DRAWBOX) += fate-filter-drawbox-replace
 fate-filter-drawbox-replace: CMD = framecrc -lavfi "$(call FATE_TSRC2,yuva420p),drawbox=x=8:y=6:w=30:h=20:color=0x2080c040:t=fill:replace=1"
+
+# a rejected x leaves drawbox as it was, and the later w command applies
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FORMAT SENDCMD DRAWBOX, FILE_PROTOCOL) += fate-filter-drawbox-commands
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FORMAT SPLIT TRIM SETPTS DRAWBOX CONCAT) += fate-filter-drawbox-commands-static
+fate-filter-drawbox-commands: tests/data/filtergraphs/drawbox-commands
+fate-filter-drawbox-commands: CMD = framecrc -/filter_complex $(TARGET_PATH)/tests/data/filtergraphs/drawbox-commands
+fate-filter-drawbox-commands-static: CMD = framecrc -lavfi "testsrc2=s=48x32:r=5:d=1,format=yuv420p,split[a][b];[a]trim=end_frame=2,drawbox=w=8:h=8:t=fill:c=red[c];[b]trim=start_frame=2,setpts=PTS-STARTPTS,drawbox=w=16:h=8:t=fill:c=red[d];[c][d]concat"
+fate-filter-drawbox-commands-static: REF = $(SRC_PATH)/tests/ref/fate/filter-drawbox-commands
+
+# rejected colours on packed RGB, which uses rgba_color directly, leave the
+# colours of drawbox and drawgrid as they were
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FORMAT SENDCMD DRAWBOX DRAWGRID, FILE_PROTOCOL) += fate-filter-drawbox-commands-rgb
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FORMAT DRAWBOX DRAWGRID) += fate-filter-drawbox-commands-rgb-static
+fate-filter-drawbox-commands-rgb: tests/data/filtergraphs/drawbox-commands-rgb
+fate-filter-drawbox-commands-rgb: CMD = framecrc -/filter_complex $(TARGET_PATH)/tests/data/filtergraphs/drawbox-commands-rgb
+fate-filter-drawbox-commands-rgb-static: CMD = framecrc -lavfi "testsrc2=s=48x32:r=5:d=1,format=rgb24,drawbox=24:16:8:8:red:t=fill,drawgrid=w=16:h=16:t=1:c=green"
+fate-filter-drawbox-commands-rgb-static: REF = $(SRC_PATH)/tests/ref/fate/filter-drawbox-commands-rgb
 
 FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT DRAWGRID) += $(addprefix fate-filter-drawgrid-, invert-bgr24 replace-rgba expr)
 fate-filter-drawgrid-invert-bgr24: CMD = framecrc -lavfi "$(call FATE_TSRC2,bgr24),drawgrid=w=16:h=12:t=2:c=invert"
@@ -1288,6 +1355,35 @@ fate-filter-scale-ref-eof: CMD = $(SCALE_FRAME_PROBE) "testsrc2=s=160x90:r=4:d=1
 FATE_FILTER_FFPROBE-$(call ALLYES, FFPROBE LAVFI_INDEV WRAPPED_AVFRAME_DECODER TESTSRC2_FILTER SPLIT_FILTER SCALE_FILTER) += fate-filter-scale-reinit
 fate-filter-scale-reinit: CMD = $(SCALE_FRAME_PROBE) "testsrc2=s=160x90:r=4:d=1,scale=eval=frame:w=if(lt(t\,0.25)\,160\,80):h=-1,split[a][b];[a]scale=iw/2:ih/2[out0];[b]scale=iw/2:ih/2:eval=frame[out1]"
 
+# crop@s shrinks the input from 48x32 to 32x16 at 0.4 s, and null keeps the
+# link at the old size as buffersrc does, so only the frames show the change.
+# Each -static test builds the same frames without a size change.
+RESIZE_DEPS = TESTSRC2 FORMAT SENDCMD CROP NULL
+RESIZE_STATIC_DEPS = TESTSRC2 FORMAT SPLIT TRIM SETPTS CROP CONCAT
+FATE_FILTER-$(call FILTERFRAMECRC, $(RESIZE_DEPS), FILE_PROTOCOL) += fate-filter-crop-resize
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FORMAT CROP) += fate-filter-crop-resize-static
+FATE_FILTER-$(call FILTERFRAMECRC, $(RESIZE_DEPS) PAD, FILE_PROTOCOL) += fate-filter-pad-resize
+FATE_FILTER-$(call FILTERFRAMECRC, $(RESIZE_STATIC_DEPS) PAD) += fate-filter-pad-resize-static
+FATE_FILTER-$(call FILTERFRAMECRC, $(RESIZE_DEPS) HQDN3D PAD, FILE_PROTOCOL) += fate-filter-hqdn3d-resize
+FATE_FILTER-$(call FILTERFRAMECRC, $(RESIZE_STATIC_DEPS) HQDN3D PAD) += fate-filter-hqdn3d-resize-static
+FATE_FILTER-$(call FILTERFRAMECRC, $(RESIZE_DEPS) OVERLAY PAD, FILE_PROTOCOL) += fate-filter-overlay-resize
+FATE_FILTER-$(call FILTERFRAMECRC, $(RESIZE_STATIC_DEPS) OVERLAY PAD) += fate-filter-overlay-resize-static
+FATE_RESIZE = $(addsuffix -resize, $(addprefix fate-filter-, crop pad hqdn3d overlay))
+$(FATE_RESIZE): fate-filter-%: tests/data/filtergraphs/%
+$(FATE_RESIZE): CMD = framecrc -/filter_complex $(TARGET_PATH)/tests/data/filtergraphs/$(@:fate-filter-%=%)
+RESIZE_SRC = testsrc2=s=48x32:r=5:d=1,format=yuv420p
+RESIZE_STATIC = $(RESIZE_SRC),split[a][b];[a]trim=end_frame=2,$(F)[c];[b]trim=start_frame=2,setpts=PTS-STARTPTS,crop=32:16,$(F)[d];[c][d]concat
+# x and y follow the new size, which keeps the same source area
+fate-filter-crop-resize-static: CMD = framecrc -lavfi "$(RESIZE_SRC),crop=16:8:8:8"
+fate-filter-pad-resize-static: F = pad=64:64:(ow-iw)/2:(oh-ih)/2
+fate-filter-pad-resize-static: CMD = framecrc -lavfi "$(RESIZE_STATIC)"
+# hqdn3d drops its temporal state at the new size
+fate-filter-hqdn3d-resize-static: F = hqdn3d,pad=48:32
+fate-filter-hqdn3d-resize-static: CMD = framecrc -lavfi "$(RESIZE_STATIC)"
+# W-w:H-h follows the corner of the smaller main input
+fate-filter-overlay-resize-static: CMD = framecrc -lavfi "$(RESIZE_SRC),split[a][b];testsrc2=s=8x8:r=5:d=1,format=yuva420p,split[c][d];[a]trim=end_frame=2[a1];[c]trim=end_frame=2[c1];[a1][c1]overlay=W-w:H-h,pad=48:32[s1];[b]trim=start_frame=2,setpts=PTS-STARTPTS,crop=32:16[b1];[d]trim=start_frame=2,setpts=PTS-STARTPTS[d1];[b1][d1]overlay=W-w:H-h,pad=48:32[s2];[s1][s2]concat"
+$(FATE_RESIZE:%=%-static): REF = $(SRC_PATH)/tests/ref/fate/$(@:fate-%-static=%)
+
 # Regression test: for a video narrower than one block and a reduced overlap,
 # dctdnoiz computed a processing width beyond the frame and accessed memory
 # outside of it. Verify that such a video is rejected for both block sizes,
@@ -1757,6 +1853,60 @@ fate-filter-xfade-slideup16: CMD = framecrc -filter_complex "color=c=red:s=8x8:r
 
 FATE_FILTER-$(call FILTERFRAMECRC, COLOR XFADE FORMAT) += fate-filter-xfade-duration0
 fate-filter-xfade-duration0: CMD = framecrc -filter_complex "color=c=red:s=8x8:r=8:d=4,format=yuv444p[a];color=c=0x0000ff:s=8x8:r=8:d=4,format=yuv444p[b];[a][b]xfade=transition=squeezeh:offset=1:duration=0"
+
+# fade over 1 s at 8 fps, progress is k/8 so the float mix is exact
+XFADE_A = testsrc2=s=32x32:r=8:d=2,format=yuv444p
+XFADE_B = testsrc2=s=32x32:r=8:d=2,format=yuv444p,negate
+# offset counts from the first frame of the first input, and the timestamps
+# of the second input do not matter
+FATE_XFADE_PTS = fate-filter-xfade-pts-first fate-filter-xfade-pts-both fate-filter-xfade-pts-out
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FORMAT NEGATE SETPTS XFADE) += $(FATE_XFADE_PTS)
+fate-filter-xfade-pts-first: CMD = framecrc -lavfi "$(XFADE_A),setpts=PTS+4[a];$(XFADE_B)[b];[a][b]xfade=offset=0.5:duration=1"
+fate-filter-xfade-pts-both:  CMD = framecrc -lavfi "$(XFADE_A),setpts=PTS+4[a];$(XFADE_B),setpts=PTS+4[b];[a][b]xfade=offset=0.5:duration=1"
+fate-filter-xfade-pts-out:   CMD = framecrc -lavfi "$(XFADE_A)[a];$(XFADE_B)[b];[a][b]xfade=offset=0.5:duration=1,setpts=PTS+4"
+fate-filter-xfade-pts-both fate-filter-xfade-pts-out: REF = $(SRC_PATH)/tests/ref/fate/filter-xfade-pts-first
+
+# inputs cropped from wider frames, each with its own linesize
+XFADE_CROP = testsrc2=s=192x32:r=8:d=2,format=yuv444p,crop=32:32:48:0$(COPY)[a];testsrc2=s=128x32:r=8:d=2,format=yuv444p,negate,crop=32:32:16:0$(COPY)[b];[a][b]xfade=offset=0.5:duration=1
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FORMAT NEGATE CROP XFADE) += fate-filter-xfade-linesize
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FORMAT NEGATE CROP COPY XFADE) += fate-filter-xfade-linesize-copy
+fate-filter-xfade-linesize fate-filter-xfade-linesize-copy: CMD = framecrc -lavfi "$(XFADE_CROP)"
+fate-filter-xfade-linesize-copy: COPY = ,copy
+fate-filter-xfade-linesize-copy: REF = $(SRC_PATH)/tests/ref/fate/filter-xfade-linesize
+
+# a first input that ends before the offset is followed by the second one
+XFADE_A_SHORT = testsrc2=s=32x32:r=8:d=0.5,format=yuv444p
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FORMAT NEGATE XFADE) += fate-filter-xfade-eof-first
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FORMAT NEGATE CONCAT) += fate-filter-xfade-eof-first-concat
+fate-filter-xfade-eof-first:        CMD = framecrc -lavfi "$(XFADE_A_SHORT)[a];$(XFADE_B)[b];[a][b]xfade=offset=1:duration=1"
+fate-filter-xfade-eof-first-concat: CMD = framecrc -lavfi "$(XFADE_A_SHORT)[a];$(XFADE_B)[b];[a][b]concat"
+fate-filter-xfade-eof-first-concat: REF = $(SRC_PATH)/tests/ref/fate/filter-xfade-eof-first
+
+# both inputs start late and the first one ends at the timestamp of its last
+# frame; setpts also maps the EOF timestamp, 8 becomes 7
+# fps is there so a repeated timestamp would show up as a missing frame
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FORMAT NEGATE SETPTS XFADE FPS) += fate-filter-xfade-eof-shift
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FORMAT NEGATE CONCAT SETPTS) += fate-filter-xfade-eof-shift-concat
+fate-filter-xfade-eof-shift:        CMD = framecrc -lavfi "$(XFADE_A_SHORT),setpts=min(PTS+4\,7)[a];$(XFADE_B),setpts=PTS+10[b];[a][b]xfade=offset=1:duration=1,fps=8"
+fate-filter-xfade-eof-shift-concat: CMD = framecrc -lavfi "$(XFADE_A_SHORT)[a];$(XFADE_B)[b];[a][b]concat,setpts=PTS+0.5/TB"
+fate-filter-xfade-eof-shift-concat: REF = $(SRC_PATH)/tests/ref/fate/filter-xfade-eof-shift
+
+# at 24 fps in time base 1/1000 the first input ends at 83, one tick before
+# its last frame plus the rounded duration, and the second input starts there
+XFADE_TB_A = testsrc2=s=32x32:r=24,settb=1/1000,trim=end_frame=2,format=yuv444p
+XFADE_TB_B = testsrc2=s=32x32:r=24:d=0.5,settb=1/1000,format=yuv444p,negate
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SETTB TRIM FORMAT NEGATE XFADE) += fate-filter-xfade-eof-tb
+fate-filter-xfade-eof-tb: CMD = framecrc -lavfi "$(XFADE_TB_A)[a];$(XFADE_TB_B)[b];[a][b]xfade=offset=1:duration=0.5" -fps_mode passthrough -enc_time_base 1:1000
+
+# a second input without frames ends the output at the offset, or where the
+# first input ended; fps uses that timestamp for the last frame
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FORMAT NEGATE XFADE TRIM) += fate-filter-xfade-eof-second
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FORMAT NEGATE XFADE TRIM FPS) += fate-filter-xfade-eof-both
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FORMAT TRIM) += fate-filter-xfade-eof-second-trim
+fate-filter-xfade-eof-second:      CMD = framecrc -lavfi "$(XFADE_A)[a];$(XFADE_B),trim=start=5[b];[a][b]xfade=offset=0.5:duration=1"
+fate-filter-xfade-eof-both:        CMD = framecrc -lavfi "$(XFADE_A_SHORT)[a];$(XFADE_B),trim=start=5[b];[a][b]xfade=offset=1:duration=1,fps=8"
+fate-filter-xfade-eof-second-trim: CMD = framecrc -lavfi "$(XFADE_A),trim=end_frame=4"
+fate-filter-xfade-eof-both fate-filter-xfade-eof-second-trim: REF = $(SRC_PATH)/tests/ref/fate/filter-xfade-eof-second
 
 # Top-bottom stereo with an odd view height: the second view has to stay inside
 # the chroma planes of the input and of the output frame. With vflip, a row
