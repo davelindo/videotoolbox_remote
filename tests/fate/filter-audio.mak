@@ -498,6 +498,31 @@ FATE_AFILTER-$(call FILTERFRAMECRC, SINE AFORMAT ASPLIT LOWPASS AMERGE AEVAL ARE
 fate-filter-biquads-tdi-disabled: CMD = framecrc -auto_conversion_filters -filter_complex "sine=f=440:r=48000:d=0.2,aformat=dblp,asplit[a][b];[b]lowpass=a=tdi:enable=0[y];[a][y]amerge,aeval=not(eq(val(0)\,val(1))):c=mono,aformat=s16"
 FATE_AFILTER-$(call FILTERFRAMECRC, SINE AFORMAT ASPLIT LOWPASS AMERGE AEVAL ARESAMPLE) += fate-filter-biquads-tdi-disabled
 
+# [x] ends in a short frame with loud samples past its end, [y] has that hop padded with silence
+# n=64 is the hop at 16 kHz, so the short frame reaches the filter without a copy
+LAST_FRAME_END    = 2583
+LAST_FRAME_SQUARE = 0.75*(2*mod(floor(n/5)\,2)-1)
+LAST_FRAME_SRC    = s=16000:n=64:d=0.2,aformat=fltp
+LAST_FRAME_TRIM   = atrim=end_sample=$(LAST_FRAME_END)
+LAST_FRAME_GRAPH  = aevalsrc=$(LAST_FRAME_SQUARE):$(LAST_FRAME_SRC),$(LAST_FRAME_TRIM),$(1)[x];aevalsrc=if(lt(n\,$(LAST_FRAME_END))\,$(LAST_FRAME_SQUARE)\,0):$(LAST_FRAME_SRC),$(1),$(LAST_FRAME_TRIM)[y];[x][y]amerge,aeval=not(eq(val(0)\,val(1))):c=mono,aformat=s16
+
+fate-filter-apsyclip-last-frame: CMD = framecrc -auto_conversion_filters -filter_complex "$(call LAST_FRAME_GRAPH,apsyclip=clip=0.25)"
+FATE_AFILTER-$(call FILTERFRAMECRC, AEVALSRC AFORMAT ATRIM APSYCLIP AMERGE AEVAL ARESAMPLE) += fate-filter-apsyclip-last-frame
+
+fate-filter-adrc-last-frame: CMD = framecrc -auto_conversion_filters -filter_complex "$(call LAST_FRAME_GRAPH,adrc=transfer=min(p\,-24))"
+FATE_AFILTER-$(call FILTERFRAMECRC, AEVALSRC AFORMAT ATRIM ADRC AMERGE AEVAL ARESAMPLE) += fate-filter-adrc-last-frame
+
+# 8 silent samples (the order) bring the delay line back to its start, so [y] is [x] delayed
+fate-filter-arls-delay-line: CMD = framecrc -auto_conversion_filters -filter_complex "aevalsrc=mod(n\,7)/8-0.375|mod(3*n\,11)/16-0.3125:s=16000:d=0.1,aformat=dblp,asplit[a0][a1];aevalsrc=mod(n\,5)/8-0.25|mod(5*n\,13)/16-0.375:s=16000:d=0.1,aformat=dblp,asplit[b0][b1];[a0][b0]arls=order=8,adelay=8S:all=1[x];[a1]adelay=8S:all=1[a2];[b1]adelay=8S:all=1[b2];[a2][b2]arls=order=8[y];[x][y]amerge,aeval=not(eq(val(0)\,val(2))*eq(val(1)\,val(3))):c=mono,aformat=s16"
+FATE_AFILTER-$(call FILTERFRAMECRC, AEVALSRC AFORMAT ASPLIT ARLS ADELAY AMERGE AEVAL ARESAMPLE) += fate-filter-arls-delay-line
+
+# the normalized coefficients and the mix are powers of two, so every product is exact and FMA cannot change the output
+fate-filter-biquads-block: CMD = framecrc -filter_complex_threads 2 -lavfi "aevalsrc=(abs(mod(7*n\,64)-32)-16)/32+(mod(n\,5)-2)/16|(mod(11*n\,48)-24)/64:s=16000:d=0.3,biquad=b0=1:b1=1:b2=0.5:a0=2:a1=-1:a2=0.25:n=1:b=600:mix=0.5,aresample"
+FATE_AFILTER-$(call FILTERFRAMECRC, AEVALSRC BIQUAD ARESAMPLE) += fate-filter-biquads-block
+
+fate-filter-ahistogram-separate: CMD = framecrc -lavfi "aevalsrc=exprs=0.5|-0.25:s=6400:d=0.08,aresample,aformat=sample_fmts=fltp:channel_layouts=stereo,ahistogram=s=64x32:r=25:scale=lin:dmode=separate"
+FATE_AFILTER-$(call FILTERFRAMECRC, AEVALSRC ARESAMPLE AFORMAT AHISTOGRAM) += fate-filter-ahistogram-separate
+
 FATE_AFILTER-yes += fate-filter-formats
 fate-filter-formats: libavfilter/tests/formats$(EXESUF)
 fate-filter-formats: CMD = run libavfilter/tests/formats$(EXESUF)
