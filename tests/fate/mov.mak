@@ -422,16 +422,20 @@ fate-mov-mp4-ctts-seek-two-tracks: CMD = run_with_temp \
 
 # The video picture starts decoding before its clipped presentation time.
 # Use the presentation time to choose the companion audio edit.
+# Frame threading can change the order in which the two decoders return frames.
 FATE_MOV_FFMPEG_FFPROBE-$(call ALLYES, TESTSRC2_FILTER SINE_FILTER ARESAMPLE_FILTER \
                                       MPEG4_ENCODER MPEG4_DECODER ALAC_ENCODER ALAC_DECODER MP4_MUXER MOV_DEMUXER \
                                       FILE_PROTOCOL) += fate-mov-video-edit-seek-audio
-fate-mov-video-edit-seek-audio: CMD = run_with_patched_temp \
+# With two workers the first and last audio packets go to the same worker.
+fate-mov-video-edit-seek-audio: THREADS = 2
+fate-mov-video-edit-seek-audio: CMD = cleanfiles="$$cleanfiles $$outfile.frames" && run_with_patched_temp \
     "$(FFMPEG) -nostdin -v error -filter_complex testsrc2=s=32x32:r=2:d=3[v];sine=r=48000:d=3[a] -map [v] -map [a] \
     -c:v mpeg4 -bf 0 -g 1 -c:a alac -ar 48000 -threads 1 -flags +bitexact -fflags +bitexact \
     -movie_timescale 1000 -video_track_timescale 1000 -output_ts_offset 1 -movflags +faststart -y" \
     "ffprobe$(PROGSSUF)$(EXESUF) -bitexact -threads $$threads -v error -read_intervals 0.1% -show_entries frame=media_type,pts,nb_samples -of csv=p=0" mp4 \
     268 "\\000\\000\\000\\144\\000\\000\\000\\000\\000\\001\\000\\000\\000\\000\\000\\144\\000\\000\\003\\266\\000\\001\\000\\000" \
-    926 "\\000\\000\\000\\144\\000\\000\\000\\000\\000\\001\\000\\000\\000\\000\\000\\144\\000\\000\\273\\200\\000\\001\\000\\000"
+    926 "\\000\\000\\000\\144\\000\\000\\000\\000\\000\\001\\000\\000\\000\\000\\000\\144\\000\\000\\273\\200\\000\\001\\000\\000" > "$$outfile.frames" && \
+    grep -v "^audio," "$$outfile.frames" && grep "^audio," "$$outfile.frames"
 
 # A reordered video track without an edit can land on PTS after an audio cut.
 FATE_MOV_FFMPEG_FFPROBE-$(call ALLYES, TESTSRC2_FILTER SINE_FILTER ARESAMPLE_FILTER \
@@ -929,6 +933,16 @@ fate-mov-pcm-remux: tests/data/asynth-44100-1.wav
 fate-mov-pcm-remux: CMD = md5 -i $(TARGET_PATH)/tests/data/asynth-44100-1.wav -map 0 -c copy -fflags +bitexact -f mp4
 fate-mov-pcm-remux: CMP = oneline
 fate-mov-pcm-remux: REF = 0e17606ac1d7f4071c9bbacc7d521da1
+
+# Both files need 4096 index entries, one per video frame or 1024 PCM samples.
+FATE_MOV_FFMPEG-$(call ALLYES, TESTSRC_FILTER RAWVIDEO_ENCODER MOV_MUXER MOV_DEMUXER FILE_PROTOCOL) += fate-mov-index-alloc
+FATE_MOV_FFMPEG-$(call ALLYES, SINE_FILTER PCM_S16LE_ENCODER MOV_MUXER MOV_DEMUXER FILE_PROTOCOL) += fate-mov-index-alloc-pcm
+fate-mov-index-alloc:     INDEX_INPUT = -filter_complex testsrc=s=4x2 -frames:v 4096 -c:v rawvideo -threads 1
+fate-mov-index-alloc-pcm: INDEX_INPUT = -filter_complex sine=samples_per_frame=1024 -frames:a 4096 -c:a pcm_s16le
+fate-mov-index-alloc fate-mov-index-alloc-pcm: libavformat/tests/seek$(EXESUF)
+fate-mov-index-alloc fate-mov-index-alloc-pcm: CMD = run_with_temp \
+    "$(FFMPEG) -nostdin -v error $(INDEX_INPUT) -f mov -y" "libavformat/tests/seek$(EXESUF) -check-index-allocation 4096" mov
+fate-mov-index-alloc fate-mov-index-alloc-pcm: CMP = null
 
 FATE_MOV_FFMPEG-$(call TRANSCODE, RAWVIDEO, MOV, TESTSRC_FILTER SETPTS_FILTER) += fate-mov-vfr
 fate-mov-vfr: CMD = md5 -filter_complex testsrc=size=2x2:duration=1,setpts=N*N:strip_fps=1 -c rawvideo -fflags +bitexact -f mov

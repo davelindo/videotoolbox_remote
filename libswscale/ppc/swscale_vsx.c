@@ -1861,16 +1861,14 @@ static void hcscale_fast_vsx(SwsInternal *c, int16_t *dst1, int16_t *dst2,
 
 #undef HCSCALE
 
-static void hScale16To19_vsx(SwsInternal *c, int16_t *_dst, int dstW,
+static void hScale16To19_vsx(enum AVPixelFormat src_format, int16_t *_dst, int dstW,
                              const uint8_t *_src, const int16_t *filter,
                              const int32_t *filterPos, int filterSize)
 {
-    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(c->opts.src_format);
     int i, j;
     int32_t *dst        = (int32_t *) _dst;
     const uint16_t *src = (const uint16_t *) _src;
-    int bits            = desc->comp[0].depth - 1;
-    int sh              = bits - 4;
+    int sh              = ff_sws_hscale_src_bits(src_format) - 5;
     vec_s16 vfilter, vin;
     vec_s32 vout, vtmp, vtmp2, vfilter32_l, vfilter32_r;
     const vec_u8 vzero = vec_splat_u8(0);
@@ -1893,12 +1891,6 @@ static void hScale16To19_vsx(SwsInternal *c, int16_t *_dst, int dstW,
                   0x8, 0x9, 0xa, 0xb, 0xc, 0xd, 0x10, 0x10},
     };
     const vec_u8 vunused = vunusedtab[filterSize % 8];
-
-    if ((isAnyRGB(c->opts.src_format) || c->opts.src_format==AV_PIX_FMT_PAL8) && desc->comp[0].depth<16) {
-        sh = 9;
-    } else if (desc->flags & AV_PIX_FMT_FLAG_FLOAT) { /* float input are process like uint 16bpc */
-        sh = 16 - 1 - 4;
-    }
 
     if (filterSize == 1) {
         for (i = 0; i < dstW; i++) {
@@ -1939,14 +1931,13 @@ static void hScale16To19_vsx(SwsInternal *c, int16_t *_dst, int dstW,
     }
 }
 
-static void hScale16To15_vsx(SwsInternal *c, int16_t *dst, int dstW,
+static void hScale16To15_vsx(enum AVPixelFormat src_format, int16_t *dst, int dstW,
                              const uint8_t *_src, const int16_t *filter,
                              const int32_t *filterPos, int filterSize)
 {
-    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(c->opts.src_format);
     int i, j;
     const uint16_t *src = (const uint16_t *) _src;
-    int sh              = desc->comp[0].depth - 1;
+    int sh              = ff_sws_hscale_src_bits(src_format) - 1;
     vec_s16 vfilter, vin;
     vec_s32 vout, vtmp, vtmp2, vfilter32_l, vfilter32_r;
     const vec_u8 vzero = vec_splat_u8(0);
@@ -1969,12 +1960,6 @@ static void hScale16To15_vsx(SwsInternal *c, int16_t *dst, int dstW,
                   0x8, 0x9, 0xa, 0xb, 0xc, 0xd, 0x10, 0x10},
     };
     const vec_u8 vunused = vunusedtab[filterSize % 8];
-
-    if (sh<15) {
-        sh = isAnyRGB(c->opts.src_format) || c->opts.src_format==AV_PIX_FMT_PAL8 ? 13 : (desc->comp[0].depth - 1);
-    } else if (desc->flags & AV_PIX_FMT_FLAG_FLOAT) { /* float input are process like uint 16bpc */
-        sh = 16 - 1;
-    }
 
     if (filterSize == 1) {
         for (i = 0; i < dstW; i++) {
@@ -2017,6 +2002,25 @@ static void hScale16To15_vsx(SwsInternal *c, int16_t *dst, int dstW,
 
 #endif /* !HAVE_BIGENDIAN */
 
+av_cold void ff_sws_hscale_dsp_init_vsx(SwsHScaleDSP *dsp, int src_bits, int dst_bits,
+                                        int filter_size, int cpu_flags)
+{
+#if !HAVE_BIGENDIAN
+    const unsigned char power8 = HAVE_POWER8 && cpu_flags & AV_CPU_FLAG_POWER8;
+
+    if (src_bits == 8) {
+        switch (dst_bits) {
+        case 15: SWS_HSCALE_ASSIGN(dsp, hScale_real_vsx); break;
+        }
+    } else if (power8) {
+        switch (dst_bits) {
+        case 15: SWS_HSCALE_ASSIGN(dsp, hScale16To15_vsx); break;
+        case 19: SWS_HSCALE_ASSIGN(dsp, hScale16To19_vsx); break;
+        }
+    }
+#endif
+}
+
 av_cold void ff_sws_init_swscale_vsx(SwsInternal *c)
 {
     enum AVPixelFormat dstFormat = c->opts.dst_format;
@@ -2026,16 +2030,10 @@ av_cold void ff_sws_init_swscale_vsx(SwsInternal *c)
 #if !HAVE_BIGENDIAN
     if (c->srcBpc == 8) {
         if (c->dstBpc <= 14) {
-            c->hyScale = c->hcScale = hScale_real_vsx;
             if (c->opts.flags & SWS_FAST_BILINEAR && c->opts.dst_w >= c->opts.src_w && c->chrDstW >= c->chrSrcW) {
                 c->hyscale_fast = hyscale_fast_vsx;
                 c->hcscale_fast = hcscale_fast_vsx;
             }
-        }
-    } else {
-        if (power8) {
-            c->hyScale = c->hcScale = c->dstBpc > 14 ? hScale16To19_vsx
-                                                     : hScale16To15_vsx;
         }
     }
     if (!is16BPS(dstFormat) && !isNBPS(dstFormat) && !isSemiPlanarYUV(dstFormat) && !isDataInHighBits(dstFormat) &&

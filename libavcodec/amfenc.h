@@ -52,8 +52,11 @@ typedef struct AMFEncoderContext {
     wchar_t             *pts_property_name;
     wchar_t             *av_frame_property_name;
 
-    int                 hwsurfaces_in_queue;
+    AVFrame           **attached_frames;
+    unsigned int        attached_frames_size;
+    int                 nb_attached_frames;
     int                 hwsurfaces_in_queue_max;
+    int                 pa_enabled;
     int                 query_timeout_supported;
 
     // helpers to handle async calls
@@ -64,7 +67,13 @@ typedef struct AMFEncoderContext {
     int64_t             dts_delay;
     int64_t             submitted_frame;
     int64_t             encoded_frame;
-    AVFifo             *output_list;
+    AMFBuffer          *retry_output;
+    AMFSurface         *pending_input;
+    AVFrame            *pending_input_frame;
+    int64_t             pending_input_pts;
+    enum AVPictureType  pending_input_pict_type;
+    int                 pending_input_crop_width;
+    int                 pending_input_crop_height;
 
     // common encoder options
 
@@ -156,6 +165,18 @@ int ff_amf_encode_init(AVCodecContext *avctx);
 * Common encoder termination function
 */
 int ff_amf_encode_close(AVCodecContext *avctx);
+
+/**
+* Initialize the encoder component. If Init() fails while the preanalysis
+* option is unset and the usage enabled pre-analysis, retry without it. If
+* set_b_frames is not NULL, the retry also disables adaptive_minigop and calls
+* set_b_frames to apply the fixed B-picture settings, with adaptive_disabled
+* set if adaptive mini-GOP was enabled.
+*/
+int ff_amf_init_encoder_component(AVCodecContext *avctx, const wchar_t *pa_enable,
+                                  const wchar_t *adaptive_minigop,
+                                  void (*set_b_frames)(AVCodecContext *avctx,
+                                                       int adaptive_disabled));
 
 /**
 * Ecoding one frame - common function for all AMF encoders

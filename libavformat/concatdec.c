@@ -858,6 +858,12 @@ static int concat_read_packet(AVFormatContext *avf, AVPacket *pkt)
            av_ts2str(pkt->pts), av_ts2timestr(pkt->pts, &st->time_base),
            av_ts2str(pkt->dts), av_ts2timestr(pkt->dts, &st->time_base));
 
+    /* The first packet of a file starts a decode. Its own demuxer gave it
+     * the discard of its priming, and the pre-roll of a seek adds nothing. */
+    if (pkt->dts != AV_NOPTS_VALUE && sti->first_dts != AV_NOPTS_VALUE &&
+        pkt->dts <= sti->first_dts)
+        ffstream(avf->streams[cs->out_stream_index])->seek_discard = 0;
+
     delta = av_rescale_q(cat->cur_file->start_time - cat->cur_file->file_inpoint,
                          AV_TIME_BASE_Q,
                          cat->avf->streams[pkt->stream_index]->time_base);
@@ -951,7 +957,7 @@ static int real_seek(AVFormatContext *avf, int stream,
     if (ret < 0 &&
         left < cat->nb_files - 1 &&
         cat->files[left + 1].start_time < max_ts) {
-        if (cat->cur_file == &cat->files[left])
+        if (cat->avf == cur_avf)
             cat->avf = NULL;
         if ((ret = open_file(avf, left + 1)) < 0)
             return ret;
@@ -972,16 +978,13 @@ static int concat_seek(AVFormatContext *avf, int stream,
         return AVERROR(ENOSYS);
     cat->avf = NULL;
     if ((ret = real_seek(avf, stream, min_ts, ts, max_ts, flags, cur_avf_saved)) < 0) {
-        if (cat->cur_file != cur_file_saved) {
-            if (cat->avf)
-                avformat_close_input(&cat->avf);
-        }
+        if (cat->avf != cur_avf_saved)
+            avformat_close_input(&cat->avf);
         cat->avf      = cur_avf_saved;
         cat->cur_file = cur_file_saved;
     } else {
-        if (cat->cur_file != cur_file_saved) {
+        if (cat->avf != cur_avf_saved)
             avformat_close_input(&cur_avf_saved);
-        }
         cat->eof = 0;
     }
     return ret;

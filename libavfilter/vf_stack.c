@@ -199,6 +199,28 @@ static int process_frame(FFFrameSync *fs)
     return ff_filter_frame(outlink, out);
 }
 
+/* the chroma of an input ends where the chroma of the next one starts */
+static int set_item_area(StackItem *item, const AVFilterLink *inlink,
+                         const AVPixFmtDescriptor *desc, int x, int y)
+{
+    int end[4], ret;
+
+    if (x > INT_MAX - inlink->w || y > INT_MAX - inlink->h)
+        return AVERROR(EINVAL);
+    if ((ret = av_image_fill_linesizes(item->x, inlink->format, x)) < 0 ||
+        (ret = av_image_fill_linesizes(end, inlink->format, x + inlink->w)) < 0)
+        return ret;
+    for (int p = 0; p < 4; p++)
+        item->linesize[p] = end[p] - item->x[p];
+
+    item->y[1] = item->y[2] = AV_CEIL_RSHIFT(y, desc->log2_chroma_h);
+    item->y[0] = item->y[3] = y;
+    item->height[1] = item->height[2] = AV_CEIL_RSHIFT(y + inlink->h, desc->log2_chroma_h) - item->y[1];
+    item->height[0] = item->height[3] = inlink->h;
+
+    return 0;
+}
+
 static int config_output(AVFilterLink *outlink)
 {
     AVFilterContext *ctx = outlink->src;
@@ -226,21 +248,11 @@ static int config_output(AVFilterLink *outlink)
                 return AVERROR(EINVAL);
             }
 
-            if ((ret = av_image_fill_linesizes(item->linesize, inlink->format, inlink->w)) < 0) {
+            if ((ret = set_item_area(item, inlink, s->desc, 0, i ? height : 0)) < 0)
                 return ret;
-            }
 
-            item->height[1] = item->height[2] = AV_CEIL_RSHIFT(inlink->h, s->desc->log2_chroma_h);
-            item->height[0] = item->height[3] = inlink->h;
-
-            if (i) {
-                item->y[1] = item->y[2] = AV_CEIL_RSHIFT(height, s->desc->log2_chroma_h);
-                item->y[0] = item->y[3] = height;
-
-                if (height > INT_MAX - ctx->inputs[i]->h)
-                    return AVERROR(EINVAL);
+            if (i)
                 height += ctx->inputs[i]->h;
-            }
         }
     } else if (s->is_horizontal) {
         for (i = 0; i < s->nb_inputs; i++) {
@@ -252,22 +264,11 @@ static int config_output(AVFilterLink *outlink)
                 return AVERROR(EINVAL);
             }
 
-            if ((ret = av_image_fill_linesizes(item->linesize, inlink->format, inlink->w)) < 0) {
+            if ((ret = set_item_area(item, inlink, s->desc, i ? width : 0, 0)) < 0)
                 return ret;
-            }
 
-            item->height[1] = item->height[2] = AV_CEIL_RSHIFT(inlink->h, s->desc->log2_chroma_h);
-            item->height[0] = item->height[3] = inlink->h;
-
-            if (i) {
-                if ((ret = av_image_fill_linesizes(item->x, inlink->format, width)) < 0) {
-                    return ret;
-                }
-
-                if (width > INT_MAX - ctx->inputs[i]->w)
-                    return AVERROR(EINVAL);
+            if (i)
                 width += ctx->inputs[i]->w;
-            }
         }
     } else if (s->nb_grid_rows && s->nb_grid_columns) {
         int inw = 0, inh = 0;
@@ -288,26 +289,10 @@ static int config_output(AVFilterLink *outlink)
                     return AVERROR(EINVAL);
                 }
 
-                if ((ret = av_image_fill_linesizes(item->linesize, inlink->format, inlink->w)) < 0) {
+                if ((ret = set_item_area(item, inlink, s->desc, inw, inh)) < 0)
                     return ret;
-                }
-
-                item->height[1] = item->height[2] = AV_CEIL_RSHIFT(inlink->h, s->desc->log2_chroma_h);
-                item->height[0] = item->height[3] = inlink->h;
-
-                if ((ret = av_image_fill_linesizes(item->x, inlink->format, inw)) < 0) {
-                    return ret;
-                }
-
-                item->y[1] = item->y[2] = AV_CEIL_RSHIFT(inh, s->desc->log2_chroma_h);
-                item->y[0] = item->y[3] = inh;
-
-                if (inw > INT_MAX - ctx->inputs[k]->w)
-                    return AVERROR(EINVAL);
                 inw += ctx->inputs[k]->w;
             }
-            if (height > INT_MAX - row_height)
-                return AVERROR(EINVAL);
             height += row_height;
             if (!i)
                 width = inw;
@@ -340,14 +325,6 @@ static int config_output(AVFilterLink *outlink)
                 return AVERROR(EINVAL);
 
             p = NULL;
-
-            if ((ret = av_image_fill_linesizes(item->linesize, inlink->format, inlink->w)) < 0) {
-                return ret;
-            }
-
-            item->height[1] = item->height[2] = AV_CEIL_RSHIFT(inlink->h, s->desc->log2_chroma_h);
-            item->height[0] = item->height[3] = inlink->h;
-
             p2 = arg;
             inw = inh = 0;
 
@@ -404,15 +381,8 @@ static int config_output(AVFilterLink *outlink)
                 }
             }
 
-            if ((ret = av_image_fill_linesizes(item->x, inlink->format, inw)) < 0) {
+            if ((ret = set_item_area(item, inlink, s->desc, inw, inh)) < 0)
                 return ret;
-            }
-
-            item->y[1] = item->y[2] = AV_CEIL_RSHIFT(inh, s->desc->log2_chroma_h);
-            item->y[0] = item->y[3] = inh;
-
-            if (inlink->w > INT_MAX - inw || inlink->h > INT_MAX - inh)
-                return AVERROR(EINVAL);
             width  = FFMAX(width,  inlink->w + inw);
             height = FFMAX(height, inlink->h + inh);
         }

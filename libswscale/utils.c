@@ -107,64 +107,6 @@ static void set_cascade_chr_pos(SwsContext *cascade, const SwsContext *sws,
     }
 }
 
-int ff_shuffle_filter_coefficients(SwsInternal *c, int *filterPos,
-                                   int filterSize, int16_t *filter,
-                                   int dstW)
-{
-#if ARCH_X86_64
-    int i, j, k;
-    int cpu_flags = av_get_cpu_flags();
-    if (!filter)
-        return 0;
-    if (EXTERNAL_AVX2_FAST(cpu_flags) && !(cpu_flags & AV_CPU_FLAG_SLOW_GATHER)) {
-        if ((c->srcBpc == 8) && (c->dstBpc <= 14)) {
-           int16_t *filterCopy = NULL;
-           if (filterSize > 4) {
-               filterCopy = av_malloc_array(dstW, filterSize * sizeof(*filterCopy));
-               if (!filterCopy)
-                   return AVERROR(ENOMEM);
-               memcpy(filterCopy, filter, dstW * filterSize * sizeof(int16_t));
-           }
-           // Do not swap filterPos for pixels which won't be processed by
-           // the main loop.
-           for (i = 0; i + 16 <= dstW; i += 16) {
-               FFSWAP(int, filterPos[i + 2], filterPos[i + 4]);
-               FFSWAP(int, filterPos[i + 3], filterPos[i + 5]);
-               FFSWAP(int, filterPos[i + 10], filterPos[i + 12]);
-               FFSWAP(int, filterPos[i + 11], filterPos[i + 13]);
-           }
-           if (filterSize > 4) {
-               // 16 pixels are processed at a time.
-               for (i = 0; i + 16 <= dstW; i += 16) {
-                   // 4 filter coeffs are processed at a time.
-                   for (k = 0; k + 4 <= filterSize; k += 4) {
-                       for (j = 0; j < 16; ++j) {
-                           int from = (i + j) * filterSize + k;
-                           int to = i * filterSize + j * 4 + k * 16;
-                           memcpy(&filter[to], &filterCopy[from], 4 * sizeof(int16_t));
-                       }
-                   }
-               }
-               // 4 pixels are processed at a time in the tail.
-               for (; i < dstW; i += 4) {
-                   // 4 filter coeffs are processed at a time.
-                   int rem = dstW - i >= 4 ? 4 : dstW - i;
-                   for (k = 0; k + 4 <= filterSize; k += 4) {
-                       for (j = 0; j < rem; ++j) {
-                           int from = (i + j) * filterSize + k;
-                           int to = i * filterSize + j * 4 + k * 4;
-                           memcpy(&filter[to], &filterCopy[from], 4 * sizeof(int16_t));
-                       }
-                   }
-               }
-           }
-           av_free(filterCopy);
-        }
-    }
-#endif
-    return 0;
-}
-
 static double getSplineCoeff(double a, double b, double c, double d,
                              double dist)
 {
@@ -1854,6 +1796,9 @@ av_cold int ff_sws_init_single_context(SwsContext *sws, SwsFilter *srcFilter,
                                     have_neon(cpu_flags)   ? 4 :
                                     have_lsx(cpu_flags)    ? 8 :
                                     have_lasx(cpu_flags)   ? 8 : 1;
+            const int src_bits = ff_sws_hscale_src_bits(srcFormat);
+            const int dst_bits = ff_sws_hscale_dst_bits(c->dstBpc);
+            SwsHScaleDSP hscale;
 
             if ((ret = initFilter(&c->hLumFilter, &c->hLumFilterPos,
                            &c->hLumFilterSize, c->lumXInc,
@@ -1864,8 +1809,13 @@ av_cold int ff_sws_init_single_context(SwsContext *sws, SwsFilter *srcFilter,
                            get_local_pos(c, 0, 0, 0),
                            get_local_pos(c, 0, 0, 0))) < 0)
                 goto fail;
-            if (ff_shuffle_filter_coefficients(c, c->hLumFilterPos, c->hLumFilterSize, c->hLumFilter, dstW) < 0)
-                goto nomem;
+            ff_sws_hscale_dsp_init(&hscale, src_bits, dst_bits, c->hLumFilterSize, cpu_flags);
+            c->hyScale = hscale.fn;
+            if (hscale.shuffle) {
+                ret = hscale.shuffle(c->hLumFilterPos, c->hLumFilterSize, c->hLumFilter, dstW);
+                if (ret < 0)
+                    goto fail;
+            }
             if ((ret = initFilter(&c->hChrFilter, &c->hChrFilterPos,
                            &c->hChrFilterSize, c->chrXInc,
                            c->chrSrcW, c->chrDstW, filterAlign, 1 << 14,
@@ -1875,8 +1825,13 @@ av_cold int ff_sws_init_single_context(SwsContext *sws, SwsFilter *srcFilter,
                            get_local_pos(c, c->chrSrcHSubSample, sws->src_h_chr_pos, 0),
                            get_local_pos(c, c->chrDstHSubSample, sws->dst_h_chr_pos, 0))) < 0)
                 goto fail;
-            if (ff_shuffle_filter_coefficients(c, c->hChrFilterPos, c->hChrFilterSize, c->hChrFilter, c->chrDstW) < 0)
-                goto nomem;
+            ff_sws_hscale_dsp_init(&hscale, src_bits, dst_bits, c->hChrFilterSize, cpu_flags);
+            c->hcScale = hscale.fn;
+            if (hscale.shuffle) {
+                ret = hscale.shuffle(c->hChrFilterPos, c->hChrFilterSize, c->hChrFilter, c->chrDstW);
+                if (ret < 0)
+                    goto fail;
+            }
         }
     } // initialize horizontal stuff
 

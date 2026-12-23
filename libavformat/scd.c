@@ -75,7 +75,7 @@ typedef struct SCDTrackHeader {
     uint32_t data_offset; /* Offset to data + this header. */
     uint32_t aux_count;
 
-    uint32_t absolute_offset;
+    int64_t  absolute_offset;
     uint32_t bytes_read;
 } SCDTrackHeader;
 
@@ -101,9 +101,9 @@ static int scd_read_table(AVFormatContext *s, SCDOffsetTable *table)
         return ret;
 
     if ((table->entries = av_calloc(table->count, sizeof(uint32_t))) == NULL)
-        return ret;
+        return AVERROR(ENOMEM);
 
-    if ((ret = avio_read(s->pb, (unsigned char*)table->entries, table->count * sizeof(uint32_t))) < 0)
+    if ((ret = ffio_read_size(s->pb, (unsigned char*)table->entries, table->count * sizeof(uint32_t))) < 0)
         return ret;
 
     for (size_t i = 0; i < table->count; i++)
@@ -169,7 +169,7 @@ static int scd_read_track(AVFormatContext *s, SCDTrackHeader *track, int index)
     if ((ret = avio_seek(s->pb, hoffset, SEEK_SET)) < 0)
         return ret;
 
-    if ((ret = avio_read(s->pb, buf, SCD_TRACK_HEADER_SIZE)) < 0)
+    if ((ret = ffio_read_size(s->pb, buf, SCD_TRACK_HEADER_SIZE)) < 0)
         return ret;
 
     track->length       = AV_RB32(buf +  0);
@@ -187,7 +187,7 @@ static int scd_read_track(AVFormatContext *s, SCDTrackHeader *track, int index)
         track->loop_start > track->loop_end)
         return AVERROR_INVALIDDATA;
 
-    track->absolute_offset = hoffset + SCD_TRACK_HEADER_SIZE + track->data_offset;
+    track->absolute_offset = (int64_t)hoffset + SCD_TRACK_HEADER_SIZE + track->data_offset;
     track->bytes_read      = 0;
 
     /* Not sure what to do with these, it seems to be fine to ignore them. */
