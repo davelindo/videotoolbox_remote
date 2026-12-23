@@ -70,102 +70,57 @@ void ff_hscale16to19_X4_neon_asm(int shift, int16_t *_dst, int dstW,
                       const uint8_t *_src, const int16_t *filter,
                       const int32_t *filterPos, int filterSize);
 
-static void ff_hscale16to15_4_neon(SwsInternal *c, int16_t *_dst, int dstW,
+static void ff_hscale16to15_4_neon(enum AVPixelFormat src_format, int16_t *_dst, int dstW,
                       const uint8_t *_src, const int16_t *filter,
                       const int32_t *filterPos, int filterSize)
 {
-    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(c->opts.src_format);
-    int sh              = desc->comp[0].depth - 1;
-
-    if (sh<15) {
-        sh = isAnyRGB(c->opts.src_format) || c->opts.src_format==AV_PIX_FMT_PAL8 ? 13 : (desc->comp[0].depth - 1);
-    } else if (desc->flags & AV_PIX_FMT_FLAG_FLOAT) { /* float input are process like uint 16bpc */
-        sh = 16 - 1;
-    }
+    int sh = ff_sws_hscale_src_bits(src_format) - 1;
     ff_hscale16to15_4_neon_asm(sh, _dst, dstW, _src, filter, filterPos, filterSize);
 
 }
 
-static void ff_hscale16to15_X8_neon(SwsInternal *c, int16_t *_dst, int dstW,
+static void ff_hscale16to15_X8_neon(enum AVPixelFormat src_format, int16_t *_dst, int dstW,
                       const uint8_t *_src, const int16_t *filter,
                       const int32_t *filterPos, int filterSize)
 {
-    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(c->opts.src_format);
-    int sh              = desc->comp[0].depth - 1;
-
-    if (sh<15) {
-        sh = isAnyRGB(c->opts.src_format) || c->opts.src_format==AV_PIX_FMT_PAL8 ? 13 : (desc->comp[0].depth - 1);
-    } else if (desc->flags & AV_PIX_FMT_FLAG_FLOAT) { /* float input are process like uint 16bpc */
-        sh = 16 - 1;
-    }
+    int sh = ff_sws_hscale_src_bits(src_format) - 1;
     ff_hscale16to15_X8_neon_asm(sh, _dst, dstW, _src, filter, filterPos, filterSize);
 
 }
 
-static void ff_hscale16to15_X4_neon(SwsInternal *c, int16_t *_dst, int dstW,
+static void ff_hscale16to15_X4_neon(enum AVPixelFormat src_format, int16_t *_dst, int dstW,
                       const uint8_t *_src, const int16_t *filter,
                       const int32_t *filterPos, int filterSize)
 {
-    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(c->opts.src_format);
-    int sh              = desc->comp[0].depth - 1;
-
-    if (sh<15) {
-        sh = isAnyRGB(c->opts.src_format) || c->opts.src_format==AV_PIX_FMT_PAL8 ? 13 : (desc->comp[0].depth - 1);
-    } else if (desc->flags & AV_PIX_FMT_FLAG_FLOAT) { /* float input are process like uint 16bpc */
-        sh = 16 - 1;
-    }
+    int sh = ff_sws_hscale_src_bits(src_format) - 1;
     ff_hscale16to15_X4_neon_asm(sh, _dst, dstW, _src, filter, filterPos, filterSize);
 }
 
-static void ff_hscale16to19_4_neon(SwsInternal *c, int16_t *_dst, int dstW,
+static void ff_hscale16to19_4_neon(enum AVPixelFormat src_format, int16_t *_dst, int dstW,
                            const uint8_t *_src, const int16_t *filter,
                            const int32_t *filterPos, int filterSize)
 {
-    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(c->opts.src_format);
-    int bits            = desc->comp[0].depth - 1;
-    int sh              = bits - 4;
-
-    if ((isAnyRGB(c->opts.src_format) || c->opts.src_format==AV_PIX_FMT_PAL8) && desc->comp[0].depth<16) {
-        sh = 9;
-    } else if (desc->flags & AV_PIX_FMT_FLAG_FLOAT) { /* float input are process like uint 16bpc */
-        sh = 16 - 1 - 4;
-    }
+    int sh = ff_sws_hscale_src_bits(src_format) - 5;
 
     ff_hscale16to19_4_neon_asm(sh, _dst, dstW, _src, filter, filterPos, filterSize);
 
 }
 
-static void ff_hscale16to19_X8_neon(SwsInternal *c, int16_t *_dst, int dstW,
+static void ff_hscale16to19_X8_neon(enum AVPixelFormat src_format, int16_t *_dst, int dstW,
                            const uint8_t *_src, const int16_t *filter,
                            const int32_t *filterPos, int filterSize)
 {
-    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(c->opts.src_format);
-    int bits            = desc->comp[0].depth - 1;
-    int sh              = bits - 4;
-
-    if ((isAnyRGB(c->opts.src_format) || c->opts.src_format==AV_PIX_FMT_PAL8) && desc->comp[0].depth<16) {
-        sh = 9;
-    } else if (desc->flags & AV_PIX_FMT_FLAG_FLOAT) { /* float input are process like uint 16bpc */
-        sh = 16 - 1 - 4;
-    }
+    int sh = ff_sws_hscale_src_bits(src_format) - 5;
 
     ff_hscale16to19_X8_neon_asm(sh, _dst, dstW, _src, filter, filterPos, filterSize);
 
 }
 
-static void ff_hscale16to19_X4_neon(SwsInternal *c, int16_t *_dst, int dstW,
+static void ff_hscale16to19_X4_neon(enum AVPixelFormat src_format, int16_t *_dst, int dstW,
                            const uint8_t *_src, const int16_t *filter,
                            const int32_t *filterPos, int filterSize)
 {
-    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(c->opts.src_format);
-    int bits            = desc->comp[0].depth - 1;
-    int sh              = bits - 4;
-
-    if ((isAnyRGB(c->opts.src_format) || c->opts.src_format==AV_PIX_FMT_PAL8) && desc->comp[0].depth<16) {
-        sh = 9;
-    } else if (desc->flags & AV_PIX_FMT_FLAG_FLOAT) { /* float input are process like uint 16bpc */
-        sh = 16 - 1 - 4;
-    }
+    int sh = ff_sws_hscale_src_bits(src_format) - 5;
 
     ff_hscale16to19_X4_neon_asm(sh, _dst, dstW, _src, filter, filterPos, filterSize);
 
@@ -173,8 +128,9 @@ static void ff_hscale16to19_X4_neon(SwsInternal *c, int16_t *_dst, int dstW,
 
 #define SCALE_FUNC(filter_n, from_bpc, to_bpc, opt) \
 void ff_hscale ## from_bpc ## to ## to_bpc ## _ ## filter_n ## _ ## opt( \
-                                                SwsInternal *c, int16_t *data, \
-                                                int dstW, const uint8_t *src, \
+                                                enum AVPixelFormat src_format, \
+                                                int16_t *data, int dstW, \
+                                                const uint8_t *src, \
                                                 const int16_t *filter, \
                                                 const int32_t *filterPos, int filterSize)
 #define SCALE_FUNCS(filter_n, opt) \
@@ -239,31 +195,31 @@ static void ff_yuv2nv12cX_neon(enum AVPixelFormat dstFormat, const uint8_t *chrD
     }
 }
 
-#define ASSIGN_SCALE_FUNC2(hscalefn, filtersize, opt) do {              \
-    if (c->srcBpc == 8) {                                               \
-        if(c->dstBpc <= 14) {                                           \
-            hscalefn =                                                  \
-                ff_hscale8to15_ ## filtersize ## _ ## opt;              \
+#define ASSIGN_SCALE_FUNC2(dsp, filtersize, opt) do {                   \
+    if (src_bits == 8) {                                                \
+        if (dst_bits == 15) {                                           \
+            SWS_HSCALE_ASSIGN(dsp,                                      \
+                ff_hscale8to15_ ## filtersize ## _ ## opt);             \
         } else                                                          \
-            hscalefn =                                                  \
-                ff_hscale8to19_ ## filtersize ## _ ## opt;              \
+            SWS_HSCALE_ASSIGN(dsp,                                      \
+                ff_hscale8to19_ ## filtersize ## _ ## opt);             \
     } else {                                                            \
-        if (c->dstBpc <= 14)                                            \
-            hscalefn =                                                  \
-                ff_hscale16to15_ ## filtersize ## _ ## opt;             \
+        if (dst_bits == 15)                                             \
+            SWS_HSCALE_ASSIGN(dsp,                                      \
+                ff_hscale16to15_ ## filtersize ## _ ## opt);            \
         else                                                            \
-            hscalefn =                                                  \
-                ff_hscale16to19_ ## filtersize ## _ ## opt;             \
+            SWS_HSCALE_ASSIGN(dsp,                                      \
+                ff_hscale16to19_ ## filtersize ## _ ## opt);            \
     }                                                                   \
 } while (0)
 
-#define ASSIGN_SCALE_FUNC(hscalefn, filtersize, opt) do {               \
+#define ASSIGN_SCALE_FUNC(dsp, filtersize, opt) do {                    \
     if (filtersize == 4)                                                \
-        ASSIGN_SCALE_FUNC2(hscalefn, 4, opt);                           \
+        ASSIGN_SCALE_FUNC2(dsp, 4, opt);                                \
     else if (filtersize % 8 == 0)                                       \
-        ASSIGN_SCALE_FUNC2(hscalefn, X8, opt);                          \
+        ASSIGN_SCALE_FUNC2(dsp, X8, opt);                               \
     else if (filtersize % 4 == 0 && filtersize % 8 != 0)                \
-        ASSIGN_SCALE_FUNC2(hscalefn, X4, opt);                          \
+        ASSIGN_SCALE_FUNC2(dsp, X4, opt);                               \
 } while (0)
 
 #define ASSIGN_VSCALE_FUNC(vscalefn, opt)                               \
@@ -347,6 +303,13 @@ av_cold void ff_sws_init_xyzdsp_aarch64(SwsInternal *c)
     }
 }
 
+av_cold void ff_sws_hscale_dsp_init_aarch64(SwsHScaleDSP *dsp, int src_bits, int dst_bits,
+                                            int filter_size, int cpu_flags)
+{
+    if (have_neon(cpu_flags))
+        ASSIGN_SCALE_FUNC(dsp, filter_size, neon);
+}
+
 av_cold void ff_sws_init_swscale_aarch64(SwsInternal *c)
 {
     int cpu_flags = av_get_cpu_flags();
@@ -354,8 +317,6 @@ av_cold void ff_sws_init_swscale_aarch64(SwsInternal *c)
     const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(dstFormat);
 
     if (have_neon(cpu_flags)) {
-        ASSIGN_SCALE_FUNC(c->hyScale, c->hLumFilterSize, neon);
-        ASSIGN_SCALE_FUNC(c->hcScale, c->hChrFilterSize, neon);
         ASSIGN_VSCALE_FUNC(c->yuv2plane1, neon);
         if (c->dstBpc == 8) {
             c->yuv2planeX = ff_yuv2planeX_8_neon;

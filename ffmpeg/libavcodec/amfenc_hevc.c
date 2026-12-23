@@ -486,8 +486,9 @@ static av_cold int amf_encode_init_hevc(AVCodecContext *avctx)
     ff_amf_fit_async_depth(avctx, ctx);
 
     // init encoder
-    res = ctx->encoder->pVtbl->Init(ctx->encoder, ctx->format, avctx->width, avctx->height);
-    AMF_RETURN_IF_FALSE(ctx, res == AMF_OK, AVERROR_BUG, "encoder->Init() failed with error %d\n", res);
+    ret = ff_amf_init_encoder_component(avctx, AMF_VIDEO_ENCODER_HEVC_PRE_ANALYSIS_ENABLE, NULL, NULL);
+    if (ret < 0)
+        return ret;
 
     // init dynamic picture control params
     if (ctx->max_au_size != -1) {
