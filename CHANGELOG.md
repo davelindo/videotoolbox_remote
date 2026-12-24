@@ -7,9 +7,14 @@ The non-version `nightly` tag is intentionally excluded.
 
 ## [Unreleased]
 
+## [v0.10.50] - 2026-12-24
+
 ### Added
 - FFmpeg packet transcodes report completed session packet and protocol byte counts in both directions.
 - An offline HEVC comparison tool checks packet transcoding and smaller upload queues against matched video output before reporting performance trade-offs.
+
+### Known issue
+- HLG-to-SDR conversion can clip the brightest highlights on macOS 27.4. The same behavior was reproduced on the preceding source version. This release leaves tone mapping unchanged.
 
 ## [v0.10.49] - 2026-12-23
 
