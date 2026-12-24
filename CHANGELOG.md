@@ -7,6 +7,13 @@ The non-version `nightly` tag is intentionally excluded.
 
 ## [Unreleased]
 
+## [v0.10.51] - 2026-12-24
+
+### Fixed
+- macOS FFmpeg packages include the x265 encoder through static linking. Upgrading Homebrew x265 no longer breaks client startup. Other Homebrew library requirements still apply.
+- Direct SwiftPM builds of the daemon record the active macOS SDK separately from the macOS 13 minimum. This prevents HLG highlight clipping observed on macOS 27.4.
+- Matching release pushes run the full build matrix once on the tag, reducing duplicate requests for hosted Mac runners.
+
 ## [v0.10.50] - 2026-12-24
 
 ### Added
