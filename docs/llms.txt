@@ -25,6 +25,8 @@ Raw NV12/P010 frame producers can hand encoding to the Mac without an intermedia
 2. **Remote Decode**: Compressed packets in, raw frames out.
 3. **Remote Transcode**: Compressed packets in/out; supported video decode/resize/encode on Mac. Files, audio, subtitles and muxing remain local. Arbitrary video filters are not offloaded.
 
+Use `tests/integration/qualify_offline.py` to compare an unfiltered split job with packet transcoding, or to test a smaller offline HEVC upload window. It checks decoded output, packet timing and protocol bytes before reporting trade-offs. Live defaults are unchanged.
+
 ## Repository Structure
 - `/vtremoted`: SwiftPM project (Server). `Sources/VTRemotedCore/` contains core logic.
 - `/ffmpeg`: FFmpeg fork (Client). `libavcodec/vtremote_*` files implement the protocol and codecs.

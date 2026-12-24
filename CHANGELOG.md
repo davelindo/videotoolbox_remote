@@ -7,6 +7,10 @@ The non-version `nightly` tag is intentionally excluded.
 
 ## [Unreleased]
 
+### Added
+- FFmpeg packet transcodes report completed session packet and protocol byte counts in both directions.
+- An offline HEVC comparison tool checks packet transcoding and smaller upload queues against matched video output before reporting performance trade-offs.
+
 ## [v0.10.49] - 2026-12-23
 
 ### Changed
