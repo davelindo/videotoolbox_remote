@@ -1173,6 +1173,8 @@ jobs:
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
+          # The ZIP extractor cannot unpack Docker's gzip build records.
+          pattern: '{ffmpeg-*,vtremoted-*,vtremote-vaapi-*}'
           path: release_assets
       - name: Flatten artifacts
         run: |
