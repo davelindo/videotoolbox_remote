@@ -66,6 +66,24 @@ case "$kind" in
         fi
       done
     fi
+    if [[ "$(uname -s)" == Darwin ]]; then
+      for executable in ffmpeg ffprobe ffplay; do
+        if [[ "$executable" == ffplay && ! -f "$tmpdir/$executable" ]]; then continue; fi
+        otool -L "$tmpdir/$executable" >"$tmpdir/$executable.libs"
+        if grep -Eq 'libx265(\.[0-9]+)*\.dylib' "$tmpdir/$executable.libs"; then
+          echo "$executable requires an external x265 dylib" >&2
+          exit 1
+        fi
+      done
+      # A missing encoder would also pass a dependency-only check.
+      "$ffmpeg_bin" -v error -nostdin -f lavfi -i testsrc2=size=128x128:rate=2 \
+        -frames:v 2 -c:v libx265 -preset ultrafast \
+        -x265-params pools=none:frame-threads=1:log-level=error "$tmpdir/x265.mkv"
+      frames="$("$tmpdir/ffprobe" -v error -count_frames -select_streams v:0 \
+        -show_entries stream=nb_read_frames -of csv=p=0 "$tmpdir/x265.mkv")"
+      [[ "$frames" == 2 ]] || { echo "x265 round trip failed in $artifact" >&2; exit 1; }
+    fi
+
     "$ffmpeg_bin" -hide_banner -version >/dev/null
     "$ffmpeg_bin" -hide_banner -filters >"$tmpdir/filters.txt"
     "$ffmpeg_bin" -hide_banner -encoders >"$tmpdir/encoders.txt"

@@ -24,10 +24,10 @@ check() {
   fi
 }
 
-ordinary=$'semver_tag=false\nrelease_candidate=false\ntagged_sync=false'
-tag=$'semver_tag=true\nrelease_candidate=false\ntagged_sync=false'
-candidate=$'semver_tag=false\nrelease_candidate=true\ntagged_sync=false'
-promoted=$'semver_tag=false\nrelease_candidate=false\ntagged_sync=true'
+ordinary=$'semver_tag=false\nrelease_candidate=false\ntagged_release=false'
+tag=$'semver_tag=true\nrelease_candidate=false\ntagged_release=false'
+candidate=$'semver_tag=false\nrelease_candidate=true\ntagged_release=false'
+promoted=$'semver_tag=false\nrelease_candidate=false\ntagged_release=true'
 
 check push refs/heads/main "$base" "$ordinary"
 check push refs/tags/v1.2.3 "$base" "$tag"
@@ -57,4 +57,21 @@ ordinary_sha="$(git rev-parse HEAD)"
 git tag v1.2.4 "$ordinary_sha"
 check push refs/heads/main "$ordinary_sha" "$ordinary"
 
-echo 'ok: tagged sync main pushes defer to release CI; other events retain validation'
+git commit -q --allow-empty -m 'Release v1.2.5 with client fixes (#12)'
+release="$(git rev-parse HEAD)"
+check push refs/heads/main "$release" "$ordinary"
+git tag v1.2.6 "$release"
+git tag v1.2.5 "$base"
+check push refs/heads/main "$release" "$ordinary"
+git tag -d v1.2.5 >/dev/null
+git tag -a v1.2.5 "$release" -m 'release'
+check push refs/heads/main "$release" "$promoted"
+check push refs/tags/v1.2.5 "$release" "$tag"
+check pull_request refs/pull/12/merge "$release" "$ordinary"
+check workflow_dispatch refs/heads/main "$release" "$ordinary"
+
+git commit -q --allow-empty -m 'Release v1.2.7-rc1'
+git tag v1.2.7
+check push refs/heads/main "$(git rev-parse HEAD)" "$ordinary"
+
+echo 'ok: matching release and sync pushes defer to tag CI; other events retain validation'

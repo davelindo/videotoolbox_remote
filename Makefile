@@ -19,7 +19,6 @@ endif
 OBJC ?= $(CC)
 OBJCC ?= $(CXX)
 SDKROOT ?= $(shell xcrun --sdk macosx --show-sdk-path 2>/dev/null)
-MACOSX_SDK_VERSION := $(shell xcrun --sdk macosx --show-sdk-version 2>/dev/null)
 # Keep release artifacts runnable on older supported macOS versions even when
 # building on macOS 27+ or with a future SDK.
 MACOSX_DEPLOYMENT_TARGET ?= 13.0
@@ -214,9 +213,7 @@ ifeq ($(IS_DARWIN),Darwin)
 	export MACOSX_DEPLOYMENT_TARGET="$(MACOSX_DEPLOYMENT_TARGET)"; \
 	if [ -n "$(PKG_CONFIG)" ]; then export PKG_CONFIG="$(PKG_CONFIG)"; fi; \
 	if [ -n "$(PKG_CONFIG_PATH)" ]; then export PKG_CONFIG_PATH="$(PKG_CONFIG_PATH)"; fi; \
-	PATH="$$path" swift build -c release $(SWIFT_BUILD_SANDBOX_FLAGS) \
-		-Xlinker -platform_version -Xlinker macos \
-		-Xlinker "$(MACOSX_DEPLOYMENT_TARGET)" -Xlinker "$(MACOSX_SDK_VERSION)"
+	PATH="$$path" swift build -c release $(SWIFT_BUILD_SANDBOX_FLAGS)
 else
 	@echo "Skipping vtremoted build (not macOS)"
 endif

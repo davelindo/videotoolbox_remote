@@ -28,6 +28,10 @@ make build
 
 Release builds default to `MACOSX_DEPLOYMENT_TARGET=13.0`. Keep that default when building on macOS 27 or newer SDKs unless a release intentionally raises the minimum supported macOS version.
 
+The daemon's Swift package records the active SDK separately from the minimum OS. This preserves HLG highlight detail when building with either `make build-vtremoted` or `swift build -c release` in `vtremoted/`. Run `bash tests/test_macos_deployment_target.sh` after building to verify both fields.
+
+The macOS FFmpeg release jobs link Homebrew's static x265 archive. The packaged tools can start across x265 upgrades. Other codec libraries remain dynamic. The artifact smoke test checks the linked libraries and encodes and decodes a short HEVC sample.
+
 This produces:
 - `vtremoted/.build/release/vtremoted`
 - `ffmpeg/ffmpeg` (with local and remote VideoToolbox codecs enabled)
@@ -47,9 +51,12 @@ VA-API 1.22 headers from source. Release artifacts target glibc 2.39.
 Locally on Linux, run `make test-vaapi-driver`. The test suite uses
 the shared repository mock and stock FFmpeg's VA-API encoders.
 
-FFmpeg sync candidates run the full CI matrix before promotion. After promotion,
-the release tag runs validation and packaging; the identical tagged sync push to
-main skips duplicate builds. FFmpeg compiler-cache checks require actual
+FFmpeg sync candidates run the full CI matrix before promotion. Push the release
+tag and `main` together with a merge subject beginning `Release vX.Y.Z`.
+When that tag resolves to the exact merge commit, the tag runs the full matrix
+and `main` runs only the CI helper checks. The same applies to a sync promotion
+with its declared tag. An absent or mismatched tag keeps normal validation.
+FFmpeg compiler-cache checks require actual
 compilation hits or misses, so a bypassed cache fails CI.
 
 If GitHub fails to allocate a hosted runner before any steps execute, the
