@@ -107,6 +107,7 @@ export VTREMOTED="$PWD/vtremoted/.build/release/vtremoted"
 - **`bench_vtremote.sh`**: Perform encoding/transcoding benchmarks.
 - Use [the hardware qualification runner]({{ site.repository_url }}/blob/main/tests/integration/README.md#qualify-a-release-pair) on a Mac before promoting a candidate. It checks the chosen FFmpeg and daemon together and verifies hardware use.
 - **`bench_sustained.py`**: Repeated natural-video and 1/2/4-session comparisons with identities, resource use, merged latency percentiles, counts and decode validation. See the [runner instructions]({{ site.repository_url }}/blob/main/tests/integration/README.md).
+- Use [`qualify_offline.py`](capture-and-encode.html#compare-offline-hevc-jobs) to compare packet processing or a smaller HEVC upload queue on the same clip. It verifies every output and reports traffic in each direction.
 - **`run_transport_regressions.py`**, **`run_decode_duplex.py`**, **`run_session_reset.sh`**: Deadline, completion, simultaneous transport and codec context-reuse regressions.
 - **`run_vtremoted_roundtrip.sh`**: Verify H.264/HEVC roundtrip correctness.
 - **`run_mock_wire_compression.sh`**: Validate LZ4 and Zstd compressed frame payloads against the Python mock server.

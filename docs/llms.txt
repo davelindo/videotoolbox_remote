@@ -4,7 +4,7 @@ permalink: /llms.txt
 ---
 # VideoToolbox Remote (`videotoolbox_remote`) Briefing
 
-**Version**: v0.10.49
+**Version**: v0.10.50
 **License**: LGPL v2.1+ by default; optional GPL components depend on FFmpeg configuration.
 **Goal**: Produce video on any PC and use a Mac's dedicated media hardware for encoding. Capture, applications, Plex and automation stay on the source machine while a macOS 13+ Mac supplies VideoToolbox over the network.
 
@@ -24,6 +24,8 @@ Raw NV12/P010 frame producers can hand encoding to the Mac without an intermedia
 1. **Remote Encode**: Raw frames (NV12/P010) in, compressed packets (H.264/HEVC) out.
 2. **Remote Decode**: Compressed packets in, raw frames out.
 3. **Remote Transcode**: Compressed packets in/out; supported video decode/resize/encode on Mac. Files, audio, subtitles and muxing remain local. Arbitrary video filters are not offloaded.
+
+Use `tests/integration/qualify_offline.py` to compare an unfiltered split job with packet transcoding, or to test a smaller offline HEVC upload window. It checks decoded output, packet timing and protocol bytes before reporting trade-offs. Live defaults are unchanged.
 
 ## Repository Structure
 - `/vtremoted`: SwiftPM project (Server). `Sources/VTRemotedCore/` contains core logic.

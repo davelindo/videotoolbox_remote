@@ -88,6 +88,66 @@ rate-limited relay for a constrained-link experiment. Its overhead is included
 in elapsed time and excluded from FFmpeg CPU time. The check leaves client
 and server defaults unchanged.
 
+### Compare offline HEVC jobs
+
+Use a short, representative H.264 or HEVC file with progressive 8-bit or
+10-bit 4:2:0 video. Choose the comparison that matches the work.
+
+| Existing job | Comparison | What changes |
+|---|---|---|
+| Remote decode followed by remote encode, with no client video processing | `packet` | The Mac keeps the decoded pictures and returns compressed packets. |
+| Local decode followed by raw HEVC upload | `upload` | The encoder allows four outstanding frames instead of sixteen. Use `--inflight` to test another smaller window. |
+
+Both comparisons use the first video stream at its original dimensions,
+HEVC Main or Main 10, a 60-frame GOP, zero B frames and a matching target
+and maximum bitrate in bits per second. The tool processes the entire sample.
+It cannot qualify local filters, presentation windows, audio, subtitles,
+HDR conversion or live capture. Keep those operations in the real workflow
+and verify the full job separately.
+
+From the source checkout on a Mac with Python 3.11+, build the client and
+release daemon, then run the relevant command. Use a new private results
+directory outside Git for each comparison.
+
+```bash
+python3 tests/integration/qualify_offline.py --compare packet \
+  --input sample.mp4 --wire lz4 --bitrate 20000000 \
+  --output "$HOME/Benchmarks/packet-comparison"
+
+python3 tests/integration/qualify_offline.py --compare upload \
+  --input sample.mp4 --wire lz4 --inflight 4 --bitrate 20000000 \
+  --output "$HOME/Benchmarks/upload-comparison"
+```
+
+The default starts an isolated daemon for each run. It checks hardware use,
+session release, drain and agreement between the two endpoints' byte counts.
+For a physical link, run on the Linux or macOS client with
+`--host "${MAC_HOST}:5555"` against a dedicated test daemon on a trusted
+network. The split path needs two simultaneous slots. Use `--ffmpeg` and
+`--ffprobe` to select matching binaries. The client needs the packet summary
+support in this checkout. With an external daemon, check hardware, CPU, peak
+memory and server timings on the Mac separately.
+
+To simulate constraints, `--limit-mbps` paces each direction of each connection
+and `--delay-ms` pauses before each media reply. The relay adds elapsed time.
+Its CPU cost is outside the two measured processes. Recheck on the actual link.
+
+The runner alternates the order over three pairs by default. It software-decodes
+each output and checks every run against the first baseline. A mismatch in
+decoded frames, timestamps, packet sizes, flags, color tags or HEVC configuration
+stops the comparison. Temporary video is removed. Keep the logs and JSON
+private because they include commands, paths and endpoint details.
+
+Read `comparison.json` alongside the individual runs. Ratios divide the candidate
+by the baseline. Lower traffic can leave throughput unchanged when the codec
+is already busy. CPU is milliseconds per frame and peak memory is per process.
+Server latency runs from submission to completed send. The two split stages
+overlap, so adding their percentiles would misstate end-to-end latency.
+If any comparable median worsens, the runner flags it and withholds the example
+command. Small differences can be noise. A zero exit means the comparison
+completed with matching video. Review the resource budget and repeat under
+representative load before adopting a setting. Defaults stay unchanged.
+
 ### Share a Mac with background jobs
 
 When capture latency matters, try `-re` **before the file input** on competing

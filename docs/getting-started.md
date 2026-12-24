@@ -65,6 +65,14 @@ For H.264/HEVC input, keep decoded frames on the Mac and send compressed packets
 
 The first video stream is transcoded; other mapped streams are copied. The Mac performs video decode, optional configured resize/pixel-format conversion and encode. Client-side audio, subtitles, files and muxing stay local. Arbitrary video filters are not part of this server path; use the remote encoder after local filtering for those jobs.
 
+If an existing job sends decoded frames back to the client and immediately
+uploads them again, [compare the two paths on the same clip](capture-and-encode.html#compare-offline-hevc-jobs).
+With an updated client at info log level, a completed packet session reports
+`packets_in`, `packets_out`, `bytes_in` and `bytes_out`. The directions are
+relative to the daemon. Counts include protocol headers, setup, acknowledgements
+and drain. They exclude TCP/IP overhead. A successful drain alone cannot
+establish that two video jobs produce equivalent output.
+
 ### HDR to SDR
 
 On macOS 15+, add `vt_remote_hdr_to_sdr=1` to the packet-transcode BSF to

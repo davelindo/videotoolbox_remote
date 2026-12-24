@@ -153,6 +153,34 @@ def slots_released(port):
     return False
 
 
+def start_daemon(daemon, max_sessions, log):
+    """Start an isolated loopback daemon. The caller owns the returned process."""
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        port = reservation.getsockname()[1]
+    server = subprocess.Popen(
+        [daemon, "--listen", f"127.0.0.1:{port}", "--max-sessions", str(max_sessions),
+         "--log-level", "1"],
+        stdout=log, stderr=subprocess.STDOUT,
+    )
+    try:
+        deadline = time.monotonic() + 5
+        while server.poll() is None:
+            try:
+                with socket.create_connection(("127.0.0.1", port), 0.1):
+                    return server, port
+            except OSError:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.02)
+        raise RuntimeError("test daemon did not listen")
+    except BaseException:
+        if server.poll() is None:
+            server.terminate()
+            reap(server, timeout=5)
+        raise
+
+
 def run_batch(args, variant, label, sessions, depth, frame_counts, directory):
     directory.mkdir()
     frame_counts = [
@@ -183,35 +211,10 @@ def run_batch(args, variant, label, sessions, depth, frame_counts, directory):
                 ],
                 check=True,
             )
-    with socket.socket() as reservation:
-        reservation.bind(("127.0.0.1", 0))
-        port = reservation.getsockname()[1]
     server_log = directory / "server.log"
     with server_log.open("w") as log:
-        server = subprocess.Popen(
-            [
-                daemon,
-                "--listen",
-                f"127.0.0.1:{port}",
-                "--max-sessions",
-                str(max(4, sessions * 2)),
-                "--log-level",
-                "1",
-            ],
-            stdout=log,
-            stderr=subprocess.STDOUT,
-        )
+        server, port = start_daemon(daemon, max(4, sessions * 2), log)
         try:
-            deadline = time.monotonic() + 5
-            while True:
-                try:
-                    with socket.create_connection(("127.0.0.1", port), 0.1):
-                        break
-                except OSError:
-                    if time.monotonic() >= deadline:
-                        raise RuntimeError("test daemon did not listen")
-                    time.sleep(0.02)
-
             def client(index, endpoint):
                 mode = args.modes[index % len(args.modes)]
                 input_path = args.output / f"input-{frame_counts[index]}.mkv"

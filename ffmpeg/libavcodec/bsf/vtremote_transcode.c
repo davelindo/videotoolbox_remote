@@ -139,6 +139,8 @@ typedef struct VTRemoteTranscodeContext {
     int64_t packets_sent;
     int64_t packets_acked;
     int64_t packets_recv;
+    int64_t bytes_sent;
+    int64_t bytes_recv;
     int64_t last_dts;
     VTRemoteWBuf pkt_buf;
     uint8_t rx_header_buf[VTREMOTE_HEADER_SIZE];
@@ -794,8 +796,11 @@ static int vtremote_send_msg(VTRemoteTranscodeContext *s, int msg_type, VTRemote
     int ret = vtremote_write_header(header_buf, sizeof(header_buf), &hdr);
     if (ret < 0)
         return ret;
-    return write_full_iov(s->fd, header_buf, VTREMOTE_HEADER_SIZE,
-                          payload_data, payload_size);
+    ret = write_full_iov(s->fd, header_buf, VTREMOTE_HEADER_SIZE,
+                         payload_data, payload_size);
+    if (ret >= 0)
+        s->bytes_sent += VTREMOTE_HEADER_SIZE + payload_size;
+    return ret;
 }
 
 static int vtremote_ensure_rx_capacity(VTRemoteTranscodeContext *s, uint32_t size)
@@ -898,6 +903,7 @@ static int vtremote_read_msg_internal(VTRemoteTranscodeContext *s, VTRemoteMsgHe
     if (s->rx_header.length == 0) {
         *hdr = s->rx_header;
         *payload = NULL;
+        s->bytes_recv += VTREMOTE_HEADER_SIZE;
         vtremote_reset_rx_state(s);
         return 0;
     }
@@ -919,6 +925,7 @@ static int vtremote_read_msg_internal(VTRemoteTranscodeContext *s, VTRemoteMsgHe
 
     *hdr = s->rx_header;
     *payload = s->rx_buf;
+    s->bytes_recv += VTREMOTE_HEADER_SIZE + hdr->length;
     vtremote_reset_rx_state(s);
     return 0;
 }
@@ -1554,6 +1561,12 @@ static int vtremote_handle_done(AVBSFContext *ctx, const VTRemoteMsgHeader *hdr)
         return AVERROR_INVALIDDATA;
     }
     s->done = 1;
+    /* Use the daemon's byte directions, as in the remote encoder and decoder. */
+    if (s->log_level >= AV_LOG_INFO)
+        av_log(ctx, AV_LOG_INFO,
+               "VT remote transcode summary: packets_in=%"PRId64" packets_out=%"PRId64
+               " bytes_in=%"PRId64" bytes_out=%"PRId64"\n",
+               s->packets_sent, s->packets_recv, s->bytes_sent, s->bytes_recv);
     return 0;
 }
 
@@ -2012,6 +2025,8 @@ static void vtremote_transcode_flush(AVBSFContext *ctx) {
     s->packets_sent = 0;
     s->packets_acked = 0;
     s->packets_recv = 0;
+    s->bytes_sent = 0;
+    s->bytes_recv = 0;
     s->last_dts = AV_NOPTS_VALUE;
     vtremote_reset_rx_state(s);
     if (s->pkt_queue) {

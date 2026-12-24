@@ -5,6 +5,7 @@ import argparse
 import os
 from pathlib import Path
 import queue
+import re
 import socket
 import struct
 import subprocess
@@ -249,9 +250,27 @@ def encoder_drain(binary, completion):
         print(f"PASS encoder drain completion={completion}")
 
 
+class CountingPeer:
+    """Count actual socket bytes independently of the client's message parser."""
+
+    def __init__(self, connection):
+        self.connection = connection
+        self.received = self.sent = 0
+
+    def recv(self, size):
+        data = self.connection.recv(size)
+        self.received += len(data)
+        return data
+
+    def sendall(self, data):
+        self.connection.sendall(data)
+        self.sent += len(data)
+
+
 def transcode_drain(binary, completion):
     """A BSF must distinguish a valid DONE from truncated or early completion."""
     failures = queue.Queue()
+    totals = []
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
@@ -260,8 +279,9 @@ def transcode_drain(binary, completion):
 
         def server():
             try:
-                with listener.accept()[0] as peer:
-                    peer.settimeout(10)
+                with listener.accept()[0] as connection:
+                    connection.settimeout(10)
+                    peer = CountingPeer(connection)
                     accept_h264_encoder(peer, "transcode-test", "test",
                                         ("mode.transcode", "packet_ack.v1"))
                     packets = []
@@ -281,20 +301,21 @@ def transcode_drain(binary, completion):
                     for body in packets:
                         peer.sendall(message(6, body))
                     if completion == "reset":
-                        reset_on_close(peer)
+                        reset_on_close(connection)
                     elif completion == "partial":
                         peer.sendall(message(8)[:5])
                     elif completion == "nonempty_done":
                         peer.sendall(message(8, b"x"))
                     elif completion == "done":
                         peer.sendall(message(8))
+                        totals.append((peer.received, peer.sent))
             except Exception as error:
                 failures.put(error)
 
         thread = threading.Thread(target=server, daemon=True)
         thread.start()
         result = subprocess.run(
-            [binary, "-hide_banner", "-v", "error", "-xerror",
+            [binary, "-hide_banner", "-v", "info", "-xerror",
              "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=30:duration=0.1",
              "-c:v", "libx264", "-preset", "ultrafast",
              "-tune", "zerolatency", "-bf", "0", "-bsf:v",
@@ -307,12 +328,16 @@ def transcode_drain(binary, completion):
         assert not thread.is_alive(), "transcode mock did not finish"
         if not failures.empty():
             raise failures.get()
+        reported = re.findall(r"VT remote transcode summary: packets_in=(\d+) packets_out=(\d+) "
+                              r"bytes_in=(\d+) bytes_out=(\d+)", result.stderr)
         if completion == "done":
             assert result.returncode == 0, result.stderr
+            assert [tuple(map(int, row)) for row in reported] == [(3, 3, *totals[0])], result.stderr
             packets = [line for line in result.stdout.splitlines() if line and not line.startswith("#")]
             assert len(packets) == 3, result.stdout
         else:
             assert result.returncode != 0, f"accepted {completion} as success: {result.stderr}"
+            assert not reported, f"reported a completed session after {completion}"
         print(f"PASS transcode drain completion={completion}")
 
 
