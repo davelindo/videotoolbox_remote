@@ -245,6 +245,24 @@ fate-mov-t35-cdsc-track: CMD = run ffprobe$(PROGSSUF)$(EXESUF) -show_entries str
 
 fate-mov-t35-rndr-track: CMD = run ffprobe$(PROGSSUF)$(EXESUF) -show_entries stream_group=index,id,nb_streams,type:stream_group_stream=index,id,codec_name,codec_type,codec_tag_string,extradata_size $(TARGET_SAMPLES)/mov/mov-t35-rndr-track.mp4
 
+# QuickTime FLAC uses a version 1 or 2 sound description and dfLa inside wave.
+FATE_MOV_FFMPEG_FFPROBE-$(call ENCDEC, FLAC, MOV, LAVFI_INDEV AEVALSRC_FILTER ARESAMPLE_FILTER PCM_F64$(if $(filter yes,$(HAVE_BIGENDIAN)),BE,LE)_DECODER PCM_S16LE_ENCODER FRAMECRC_MUXER PIPE_PROTOCOL) += fate-mov-flac-stereo fate-mov-flac-multichannel fate-mov-flac-7.1
+fate-mov-flac-stereo: FLAC_SRC = 0.1*sin(440*2*PI*t)|0.2*sin(660*2*PI*t):s=48000
+fate-mov-flac-multichannel: FLAC_SRC = 0.1|0.2|0.3|0.4|0.5|0.6:c=FL+FR+FC+LFE+TFL+TFR:s=96000
+fate-mov-flac-7.1: FLAC_SRC = 0.1|0.2|0.3|0.4|0.5|0.6|0.7|0.8:c=7.1:s=48000
+fate-mov-flac-stereo fate-mov-flac-multichannel fate-mov-flac-7.1: CMD = transcode lavfi "aevalsrc=$(FLAC_SRC):d=0.1" mov \
+    "-auto_conversion_filters -c:a flac -sample_fmt s16" "-c:a pcm_s16le" \
+    "-show_entries stream=codec_name,codec_tag_string,sample_rate,channels,channel_layout,bits_per_raw_sample"
+
+FATE_MOV_FFMPEG_FFPROBE-$(call ENCDEC, FLAC, MP4 MOV, LAVFI_INDEV AEVALSRC_FILTER ARESAMPLE_FILTER PCM_F64$(if $(filter yes,$(HAVE_BIGENDIAN)),BE,LE)_DECODER PCM_S16LE_ENCODER FRAMECRC_MUXER PIPE_PROTOCOL) += fate-mov-mp4-flac
+fate-mov-mp4-flac: CMD = transcode lavfi "aevalsrc=0.1|0.2:s=48000:d=0.1" mp4 \
+    "-auto_conversion_filters -c:a flac -sample_fmt s16" "-c:a pcm_s16le" \
+    "-show_entries stream=codec_name,codec_tag_string,sample_rate,channels,channel_layout,bits_per_raw_sample"
+
+FATE_MOV_FFMPEG-$(call ENCDEC, FLAC, MOV, LAVFI_INDEV AEVALSRC_FILTER ARESAMPLE_FILTER PCM_F64$(if $(filter yes,$(HAVE_BIGENDIAN)),BE,LE)_DECODER PCM_S16LE_ENCODER FRAMECRC_MUXER PIPE_PROTOCOL) += fate-mov-flac-fragmented
+fate-mov-flac-fragmented: CMD = transcode lavfi "aevalsrc=0.1|0.2:s=96000:d=0.055" mov \
+    "-auto_conversion_filters -c:a flac -sample_fmt s16 -frame_size 1024 -frag_duration 12500" "-c:a pcm_s16le"
+
 # Without an edit list, the end of an Opus stream is trimmed by shortening the
 # last sample, here from 960 to 168.
 FATE_MOV_FFMPEG-$(call REMUX, MP4 MOV, OPUS_ENCODER LAVFI_INDEV PCM_U8_DECODER ANULLSRC_FILTER ARESAMPLE_FILTER) += fate-mov-mp4-opus-trim
@@ -363,8 +381,8 @@ fate-mov-seek-subtitle-rounding: CMD = run_with_temp \
     "ffprobe$(PROGSSUF)$(EXESUF) -v error -nofind_stream_info -read_intervals 4.48%+\#1 \
     -show_entries packet=stream_index,pts,duration -of compact" mp4
 
-# The video time base rounds 0.1596 s to a key at 0.160 s. Only at the
-# exact key time may the audio seek use that key's PTS and declared preroll.
+# The video time base rounds 0.1596 s to a key at 0.160 s. The audio starts
+# at the DTS of that key for both requests.
 FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call TRANSCODE, MPEG4, MP4 MOV, LAVFI_INDEV TESTSRC2_FILTER WRAPPED_AVFRAME_DECODER AAC_DECODER) \
                         += fate-mov-seek-audio-rounding
 fate-mov-seek-audio-rounding: CMD = transcode lavfi "testsrc2=s=64x64:r=25:d=1" mp4 \
@@ -405,7 +423,8 @@ fate-mov-seek-sparse-secondary: CMD = run_with_patched_temp \
     -show_entries packet=stream_index,pts,dts,pos,flags -of csv=p=0" mp4 \
     2274 "\\0076" 2294 "\\0002" 2320 "\\0024" 2328 "\\0007\\0275" 2336 "\\0144free"
 
-# An AAC frame of preroll is shorter than one tick of the video clock.
+# The audio starts at the DTS of the video key, two ticks of the video clock
+# before its PTS.
 FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call TRANSCODE, MPEG4, MP4 MOV, LAVFI_INDEV TESTSRC2_FILTER WRAPPED_AVFRAME_DECODER AAC_DECODER) \
                         += fate-mov-seek-aac-coarse-video-clock
 fate-mov-seek-aac-coarse-video-clock: CMD = transcode lavfi "testsrc2=s=48x32:r=10:d=1" mp4 \
@@ -560,6 +579,22 @@ fate-mov-mp4-fragmented-ttml-dfxp: CMD = transcode srt $(TARGET_SAMPLES)/sub/Sub
   "-select_streams s -of csv -show_packets -show_data_hash crc32" \
   "-f lavfi -i smptehdbars=duration=24.5245:size=320x180:rate=24000/1001,format=yuv420p" \
   "" "" "data"
+
+FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call ALLYES, ASF_DEMUXER MOV_DEMUXER ISMV_MUXER WMAV2_DECODER WMAPRO_DECODER FILE_PROTOCOL PIPE_PROTOCOL) += fate-mov-ismv-wma
+fate-mov-ismv-wma: CMD = cleanfiles="$$cleanfiles $$outfile.ismv" && \
+    ffmpeg -i $(TARGET_SAMPLES)/wmav2/wma2-8000-mono.wma -i $(TARGET_SAMPLES)/isom/vc1-wmapro.ism \
+    -map 0:a -map 1:a -c copy -movflags isml -f ismv - > "$$outfile.ismv" && \
+    grep -q "name=\"FourCC\" value=\"WMA2\"" "$$outfile.ismv" && \
+    grep -q "name=\"AudioTag\" value=\"353\"" "$$outfile.ismv" && \
+    probe -v error -count_frames -show_entries stream=codec_name,codec_tag,extradata_size,nb_read_frames -of csv=p=0 pipe:0 < "$$outfile.ismv"
+
+# The decoder needs the bit rate, but all samples have the same size in stsz.
+FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call ALLYES, ASF_DEMUXER MOV_MUXER MOV_DEMUXER WMAV2_DECODER FILE_PROTOCOL) += fate-mov-wmav2-frag-keyframe
+fate-mov-wmav2-frag-keyframe: CMD = cleanfiles="$$cleanfiles $$outfile.mov" && \
+    ffmpeg -i $(TARGET_SAMPLES)/wmav2/wma2-8000-mono.wma -c copy -movflags frag_keyframe -frag_duration 600000 -y "$$outfile.mov" && \
+    probe -v error -count_frames -show_entries stream=codec_name,bit_rate,nb_read_frames -of csv=p=0 "$$outfile.mov"
+fate-mov-wmav2-frag-keyframe: CMP = oneline
+fate-mov-wmav2-frag-keyframe: REF = wmav2,9114,19
 
 define FATE_MOV_CENC_TEST
 FATE_MOV_FFMPEG_SAMPLES-$(call REMUX, MP4 $(4), MOV_DEMUXER $(2)_PARSER EXTRACT_EXTRADATA_BSF $(8)) += fate-mov-$(1)-$(6)
@@ -820,6 +855,15 @@ fate-mov-aac-head-skip-duration: CMD = transcode mov $(TARGET_SAMPLES)/audiomatc
     "-map 0:a:0 -c copy -bsf:a trim=start=128,setts=ts=TS-128:duration=404 -frames:a 1 -movie_timescale 44100 -avoid_negative_ts disabled" \
     "-c copy" "-show_entries packet=pts,duration:stream=duration_ts -of compact" "" "" "-ignore_editlist 1"
 
+# Preserve the complete wave payload, including its terminator.
+FATE_MOV_FFMPEG_SAMPLES-$(call REMUX, MOV, QDM2_DECODER) += fate-mov-qdm2-remux
+fate-mov-qdm2-remux: CMD = transcode mov $(TARGET_SAMPLES)/qt-surge-suite/surge-2-16-B-QDM2.mov mov "-c copy -frames:a 1" "-c copy"
+
+# Matroska has no block alignment, it comes from the codec configuration.
+FATE_MOV_FFMPEG_SAMPLES-$(call FRAMECRC, MOV MATROSKA,, MOV_MUXER MATROSKA_MUXER PIPE_PROTOCOL) += fate-mov-qdmc-matroska-remux
+fate-mov-qdmc-matroska-remux: CMD = ffmpeg -i $(TARGET_SAMPLES)/qdmc/rumcoke.mov -map 0:a -c copy -frames:a 2 -f matroska - | \
+    ffmpeg -i pipe:0 -c copy -movflags empty_moov -f mov - | framecrc -i pipe:0 -c copy
+
 # QDMC configuration must be written back in a wave atom
 FATE_MOV_FFMPEG_SAMPLES-$(call REMUX, MOV, QDMC_DECODER) += fate-mov-qdmc-remux
 fate-mov-qdmc-remux: CMD = transcode mov $(TARGET_SAMPLES)/qdmc/rumcoke.mov mov "-c copy -t 0.4" "-c copy"
@@ -860,12 +904,12 @@ fate-mov-gama-only-color-trc: CMD = stream_remux mov $(TARGET_SAMPLES)/mov/test_
     "-select_streams v -show_entries stream=color_primaries,color_transfer,color_space -of default=nw=1"
 
 # format-level branding: major_brand, minor_version, compatible_brands should be deleted on re-encode
-FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call ENCDEC, AAC AAC, NUT MOV) += fate-mov-reenc-delete-format-metadata
+FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call ENCDEC, AAC AAC, NUT MOV, NUT_DEMUXER NULL_MUXER) += fate-mov-reenc-delete-format-metadata
 fate-mov-reenc-delete-format-metadata: CMD = transcode mov $(TARGET_SAMPLES)/cover_art/Owner-iTunes_9.0.3.15.m4a nut "-map 0:a:0 -c:a aac -bitexact -t 0.1" "-c copy -t 0.1" "-show_entries format_tags" "" "" "" null
 
 # audio-only format tags (gapless_playback, iTunSMPB, iTunNORM) must survive when
 # only the cover-art video stream is re-encoded and the audio is stream-copied
-FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call ENCDEC, PNG MJPEG, NUT MOV, SCALE_FILTER) += fate-mov-cover-reenc-keeps-audio-format-tags
+FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call ENCDEC, PNG MJPEG, NUT MOV, SCALE_FILTER NUT_DEMUXER NULL_MUXER) += fate-mov-cover-reenc-keeps-audio-format-tags
 fate-mov-cover-reenc-keeps-audio-format-tags: CMD = transcode mov $(TARGET_SAMPLES)/cover_art/Owner-iTunes_9.0.3.15.m4a nut "-map 0:a:0 -c:a copy -map 0:v:0 -filter:v scale -c:v png -bitexact -t 0.1" "-c copy -t 0.1" "-show_entries format_tags" "" "" "" null
 
 # stream-level branding: vendor_id should be deleted on re-encode
@@ -887,6 +931,24 @@ fate-mov-mp4-mp3-strict: CMD = run_with_temp \
     "$(FFMPEG) -nostdin -v error -i $(TARGET_SAMPLES)/mpegaudio/packed_maindata.mp3.mp4 \
     -map 0:a:0 -c copy -strict strict -f mp4 -y" \
     "ffprobe$(PROGSSUF)$(EXESUF) -v error -show_entries stream=codec_tag_string -of csv=p=0" mp4
+
+# Check the format-specific tags and codec configuration in both directions.
+MOV_COPY_TAG = \
+    ffmpeg -i $(1) -c copy -y $(TARGET_PATH)/$(2).mov && \
+    probe -nofind_stream_info -show_entries stream=codec_tag_string,extradata_hash -show_data_hash md5 -of compact $(TARGET_PATH)/$(2).mov && \
+    ffmpeg -i $(TARGET_PATH)/$(2).mov -c copy -y $(TARGET_PATH)/$(2).mp4 && \
+    probe -nofind_stream_info -show_entries stream=codec_tag_string,extradata_hash -show_data_hash md5 -of compact $(TARGET_PATH)/$(2).mp4
+
+# This 1 kHz fixture loses 24 samples on remux independently of the tag.
+FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call ALLYES, FILE_PROTOCOL MOV_DEMUXER MOV_MUXER MP4_MUXER) += fate-mov-opus-copy-tag
+fate-mov-opus-copy-tag: CLEANFILES = tests/data/fate/mov-opus-copy-tag.mov tests/data/fate/mov-opus-copy-tag.mp4
+fate-mov-opus-copy-tag: CMD = $(call MOV_COPY_TAG,$(TARGET_SAMPLES)/mov/opus-timescale1000-full.mp4,tests/data/fate/mov-opus-copy-tag)
+
+FATE_MOV_FFMPEG_FFPROBE-$(call ALLYES, FILE_PROTOCOL MOV_DEMUXER MOV_MUXER MP4_MUXER FLAC_ENCODER LAVFI_INDEV ANULLSRC_FILTER PCM_U8_DECODER ARESAMPLE_FILTER) += fate-mov-flac-copy-tag
+fate-mov-flac-copy-tag: CLEANFILES = tests/data/fate/mov-flac-copy-tag-in.mp4 tests/data/fate/mov-flac-copy-tag.mov tests/data/fate/mov-flac-copy-tag.mp4
+fate-mov-flac-copy-tag: CMD = \
+    ffmpeg -f lavfi -i anullsrc=r=48000:cl=stereo:d=0.1 -auto_conversion_filters -c:a flac -sample_fmt s16 -y $(TARGET_PATH)/tests/data/fate/mov-flac-copy-tag-in.mp4 && \
+    $(call MOV_COPY_TAG,$(TARGET_PATH)/tests/data/fate/mov-flac-copy-tag-in.mp4,tests/data/fate/mov-flac-copy-tag)
 
 # The 1080-line DV bitstream does not signal progressive frames: keep dvh2.
 FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call ALLYES, FFMPEG FFPROBE MOV_MUXER MOV_DEMUXER FILE_PROTOCOL) += fate-mov-dv-tag-copy-1080p25
@@ -928,6 +990,40 @@ FATE_MOV_FFMPEG-$(call REMUX, MOV, ADPCM_IMA_QT_ENCODER WAV_DEMUXER PCM_S16LE_DE
                           += fate-mov-ima4-96k
 fate-mov-ima4-96k: tests/data/asynth-96000-1.wav
 fate-mov-ima4-96k: CMD = transcode wav $(TARGET_PATH)/tests/data/asynth-96000-1.wav mov "-af aresample -t 0.002 -c:a adpcm_ima_qt" "-c copy"
+
+# A final IMA4 edit cuts the second block inside a grouped MOV packet.
+FATE_MOV_FFMPEG-$(call REMUX, MOV, ADPCM_IMA_QT_ENCODER ADPCM_IMA_QT_DECODER WAV_DEMUXER PCM_S16LE_DECODER PCM_S16LE_ENCODER ARESAMPLE_FILTER ATRIM_FILTER) \
+                          += fate-mov-ima4-tail
+fate-mov-ima4-tail: tests/data/asynth-44100-1.wav
+fate-mov-ima4-tail: CMD = transcode wav $(TARGET_PATH)/tests/data/asynth-44100-1.wav mov \
+  "-af aresample,atrim=end_sample=65 -movie_timescale 44100 -c:a adpcm_ima_qt -output_ts_offset 0.01" "-af aresample -c:a pcm_s16le"
+
+# The last MACE6 packet contains 27 padding samples, including four whole blocks.
+MOV_MACE6_TRIM = fate-mov-mace6-fragment-trim fate-mov-mace6-hybrid-trim fate-mov-mace6-no-editlist fate-mov-mace6-early-dts
+FATE_MOV_FFMPEG_SAMPLES-$(call ALLYES, MOV_DEMUXER MOV_MUXER FILE_PROTOCOL MACE6_DECODER ARESAMPLE_FILTER SETTS_BSF PCM_S16LE_ENCODER PCM_S16LE_MUXER) += $(MOV_MACE6_TRIM)
+fate-mov-mace6-fragment-trim: MOVFLAGS = -movflags +empty_moov
+fate-mov-mace6-hybrid-trim:   MOVFLAGS = -movflags +hybrid_fragmented
+fate-mov-mace6-no-editlist:   MOVFLAGS = -use_editlist 0
+# An early packet must not shorten the fragment before it.
+fate-mov-mace6-early-dts:     MOVFLAGS = -bsf:a "setts=ts=TS-6*eq(N\,2)" -movflags +empty_moov+frag_every_frame
+$(MOV_MACE6_TRIM): CMD = cleanfiles="$$cleanfiles $$outfile.mov" && \
+    ffmpeg -i $(TARGET_SAMPLES)/qtrle/Animation-16Greys.mov -map 0:a:0 -c:a copy $(MOVFLAGS) -y "$$outfile.mov" && \
+    md5 -i "$$outfile.mov" -af aresample -c:a pcm_s16le -f s16le
+$(MOV_MACE6_TRIM): CMP = oneline
+$(MOV_MACE6_TRIM): REF = e534031c975afd18f7b153f309210999
+
+# A rounded-up edit must not trim the blocks in the last grouped packet.
+FATE_MOV_FFMPEG-$(call REMUX, MOV, ADPCM_IMA_QT_ENCODER ADPCM_IMA_QT_DECODER WAV_DEMUXER PCM_S16LE_DECODER PCM_S16LE_ENCODER ARESAMPLE_FILTER ATRIM_FILTER) \
+                          += fate-mov-ima4-rounded-end
+fate-mov-ima4-rounded-end: tests/data/asynth-48000-1.wav
+fate-mov-ima4-rounded-end: CMD = transcode wav $(TARGET_PATH)/tests/data/asynth-48000-1.wav mov \
+  "-af aresample,atrim=end_sample=448 -movie_timescale 600 -c:a adpcm_ima_qt" "-af aresample -c:a pcm_s16le"
+
+# The second track starts 100 ms late, without an edit list to say so.
+FATE_MOV_FFMPEG_SAMPLES-$(call REMUX, MOV) += fate-mov-ima4-frag-delay
+fate-mov-ima4-frag-delay: CMD = transcode mov $(TARGET_SAMPLES)/qt-surge-suite/surge-1-16-B-ima4.mov mov \
+    "-map 0:a -map 1:a -c copy -t 0.12 -movflags empty_moov" "-map 0:1 -c copy" "" \
+    "-itsoffset 0.1 -i $(TARGET_SAMPLES)/qt-surge-suite/surge-1-16-B-ima4.mov"
 
 fate-mov-pcm-remux: tests/data/asynth-44100-1.wav
 fate-mov-pcm-remux: CMD = md5 -i $(TARGET_PATH)/tests/data/asynth-44100-1.wav -map 0 -c copy -fflags +bitexact -f mp4
@@ -1677,6 +1773,30 @@ fate-mov-adpcm-ima-qt-flat-trim: tests/data/mov-adpcm_ima_qt-trim.mov
 fate-mov-adpcm-ima-qt-flat-trim: CMD = transcode mov $(TARGET_PATH)/tests/data/mov-adpcm_ima_qt-trim.mov mov \
   "-c:a copy -movie_timescale 1024 -use_editlist 1" "-c copy" "-show_entries stream=duration_ts"
 
+FATE_MOV_FFMPEG-$(call ENCDEC2, ADPCM_G726, PCM_S16LE, WAV, MOV_MUXER MOV_DEMUXER PIPE_PROTOCOL CRC_MUXER ARESAMPLE_FILTER) += fate-mov-g726-remux
+fate-mov-g726-remux: tests/data/asynth-8000-1.wav
+fate-mov-g726-remux: CMD = cleanfiles="$$cleanfiles $$outfile.wav" && \
+    ffmpeg -auto_conversion_filters -i $(TARGET_PATH)/tests/data/asynth-8000-1.wav -c:a g726 -b:a 32k -f wav - > "$$outfile.wav" && \
+    patch_bytes "$$outfile.wav" 28 "\000\000\000\000" && \
+    ffmpeg -i pipe:0 -c:a copy -movflags empty_moov -f mov - < "$$outfile.wav" | crc -i pipe:0 -c:a pcm_s16le
+fate-mov-g726-remux: CMP = oneline
+fate-mov-g726-remux: REF = CRC=0xabcddcf0
+
+# The decoder needs the code size from the WAVE header, the muxer the block length.
+FATE_MOV_FFMPEG_SAMPLES-$(call ALLYES, WAV_DEMUXER MOV_MUXER MOV_DEMUXER ADPCM_SANYO_DECODER PCM_S16LE_ENCODER ARESAMPLE_FILTER CRC_MUXER FILE_PROTOCOL PIPE_PROTOCOL) += fate-mov-adpcm-sanyo-remux
+fate-mov-adpcm-sanyo-remux: CMD = cleanfiles="$$cleanfiles $$outfile.mov" && \
+    ffmpeg -i $(TARGET_SAMPLES)/sanyo/sanyo-mono-3bit-8000.wav -c copy -y "$$outfile.mov" && \
+    crc -i "$$outfile.mov" -af aresample -c:a pcm_s16le
+fate-mov-adpcm-sanyo-remux: CMP = oneline
+fate-mov-adpcm-sanyo-remux: REF = CRC=0x95d01509
+
+# The last block is shorter than the block alignment.
+FATE_MOV_FFMPEG_SAMPLES-$(call ALLYES, WAV_DEMUXER MOV_MUXER MOV_DEMUXER ADPCM_IMA_WAV_DECODER PCM_S16LE_ENCODER ARESAMPLE_FILTER CRC_MUXER FILE_PROTOCOL PIPE_PROTOCOL) += fate-mov-ima-wav-3bit
+fate-mov-ima-wav-3bit: CMD = ffmpeg -i $(TARGET_SAMPLES)/wav/IMAADPCM_3bits.wav -c copy -movflags empty_moov -f mov - | \
+    crc -i pipe:0 -map 0:a -map 0:a -filter:a:0 aresample -c:a:0 pcm_s16le -c:a:1 copy
+fate-mov-ima-wav-3bit: CMP = oneline
+fate-mov-ima-wav-3bit: REF = CRC=0xf797ff8c
+
 FATE_MOV_FFMPEG_FFPROBE-$(call ALLYES, ADPCM_MS_ENCODER ADPCM_MS_DECODER PCM_S16LE_DECODER PCM_S16LE_ENCODER WAV_MUXER WAV_DEMUXER MOV_MUXER MOV_DEMUXER FRAMECRC_MUXER FILE_PROTOCOL PIPE_PROTOCOL) += fate-mov-adpcm-ms-remux
 FATE_MOV_FFMPEG_FFPROBE-$(call ALLYES, ADPCM_IMA_WAV_ENCODER ADPCM_IMA_WAV_DECODER PCM_S16LE_DECODER PCM_S16LE_ENCODER ARESAMPLE_FILTER WAV_MUXER WAV_DEMUXER MOV_MUXER MOV_DEMUXER FRAMECRC_MUXER FILE_PROTOCOL PIPE_PROTOCOL) += fate-mov-adpcm-ima-wav-remux
 fate-mov-adpcm-ms-remux: tests/data/mov-adpcm_ms.wav
@@ -1705,6 +1825,11 @@ fate-mov-adpcm-ms-mov-remux: CMD = transcode mov $(TARGET_PATH)/tests/data/mov-a
 fate-mov-adpcm-ima-wav-mov-remux: tests/data/mov-adpcm_ima_wav.mov
 fate-mov-adpcm-ima-wav-mov-remux: CMD = transcode mov $(TARGET_PATH)/tests/data/mov-adpcm_ima_wav.mov mov "-c:a copy" "-af aresample -c:a pcm_s16le" "-show_entries stream=codec_name,sample_rate,channels,duration_ts"
 
+FATE_MOV_FFMPEG_FFPROBE-$(call REMUX, MOV, WAV_DEMUXER PCM_S16LE_DECODER ADPCM_MS_ENCODER) += fate-mov-adpcm-ms-mov-remux-no-editlist
+fate-mov-adpcm-ms-mov-remux-no-editlist: tests/data/mov-adpcm_ms.mov
+fate-mov-adpcm-ms-mov-remux-no-editlist: CMD = transcode mov $(TARGET_PATH)/tests/data/mov-adpcm_ms.mov mov \
+  "-c:a copy -use_editlist 0 -movie_timescale 44100" "-c:a copy" "-show_entries stream=duration_ts:format=duration"
+
 FATE_MOV_FFMPEG_FFPROBE-$(call REMUX, MOV, WAV_DEMUXER PCM_S16LE_DECODER ADPCM_MS_ENCODER) += fate-mov-adpcm-ms-remux-delay-moov
 fate-mov-adpcm-ms-remux-delay-moov: tests/data/mov-adpcm_ms.mov
 fate-mov-adpcm-ms-remux-delay-moov: CMD = transcode mov $(TARGET_PATH)/tests/data/mov-adpcm_ms.mov mov \
@@ -1732,6 +1857,16 @@ fate-mov-cover-long-chapters: CMD = run_with_temp "$(FFMPEG) -nostdin -v error -
   -f ffmetadata -i $(TARGET_PATH)/tests/data/mov-long-chapters.ffmeta -i $(TARGET_SAMPLES)/cover_art/Owner-iTunes_9.0.3.15.m4a \
   -map '[a]' -map 1:v:0 -map_chapters 0 -c:a aac -c:v copy -disposition:v attached_pic -movie_timescale 10000000 -movflags disable_chpl -f ipod -y" \
   "ffprobe$(PROGSSUF)$(EXESUF) -v error -of compact=p=0 -show_entries stream_disposition=attached_pic:chapter=start_time,end_time:chapter_tags=title" m4b
+
+# Above 65535 Hz, version 2 carries the codec block geometry.
+tests/data/mov-adpcm_ms-96k.wav: TAG = GEN
+tests/data/mov-adpcm_ms-96k.wav: ffmpeg$(PROGSSUF)$(EXESUF) tests/data/asynth-96000-1.wav | tests/data
+	$(M)$(TARGET_EXEC) $(TARGET_PATH)/$< -nostdin -v error -fflags +bitexact -i $(TARGET_PATH)/tests/data/asynth-96000-1.wav -t 0.1 -c:a adpcm_ms -flags +bitexact -fflags +bitexact -y $(TARGET_PATH)/$@
+
+FATE_MOV_FFMPEG_FFPROBE-$(call ALLYES, ADPCM_MS_ENCODER ADPCM_MS_DECODER PCM_S16LE_DECODER PCM_S16LE_ENCODER WAV_MUXER WAV_DEMUXER MOV_MUXER MOV_DEMUXER FRAMECRC_MUXER FILE_PROTOCOL PIPE_PROTOCOL) += fate-mov-adpcm-ms-96k
+fate-mov-adpcm-ms-96k: tests/data/mov-adpcm_ms-96k.wav
+fate-mov-adpcm-ms-96k: CMD = transcode wav $(TARGET_PATH)/tests/data/mov-adpcm_ms-96k.wav mov \
+  "-c:a copy" "-c:a pcm_s16le" "-show_entries stream=codec_name,sample_rate,channels,duration_ts"
 
 FATE_FFMPEG += $(FATE_MOV_FFMPEG-yes)
 FATE_FFMPEG_FFPROBE += $(FATE_MOV_FFMPEG_FFPROBE-yes)

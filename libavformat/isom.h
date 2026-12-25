@@ -514,9 +514,6 @@ typedef struct MOVContext {
     unsigned heif_icc_profile_items;
 } MOVContext;
 
-struct MPEG4AudioConfig;
-int ff_mov_audio_frame_length(const struct MPEG4AudioConfig *c);
-
 int ff_mp4_read_descr_len(AVIOContext *pb);
 int ff_mp4_read_descr(void *logctx, AVIOContext *pb, int *tag);
 int ff_mp4_read_dec_config_descr(void *logctx, AVStream *st, AVIOContext *pb);
@@ -596,17 +593,36 @@ void ff_mp4_parse_es_descr(AVIOContext *pb, int *es_id);
 int ff_mov_read_esds(AVFormatContext *fc, AVIOContext *pb);
 int ff_mov_audio_sample_rate(const AVCodecParameters *par);
 
+/** These codecs can signal a shorter block than the nominal packet size. */
+static inline int ff_mov_has_variable_frame_size(enum AVCodecID id)
+{
+    return id == AV_CODEC_ID_FLAC || id == AV_CODEC_ID_ALAC ||
+           id == AV_CODEC_ID_OPUS || id == AV_CODEC_ID_VORBIS;
+}
+
 /**
  * Decoded length of an audio packet, read from its coded frame headers or
  * else derived from the codec parameters.
  *
+ * Pass NULL for pkt to get the nominal MOV frame size from the codec parameters.
  * For Vorbis, pass every packet of the active configuration in decode order.
- * @return the decoded sample count at par->sample_rate, 0 if unknown
+ * @return the decoded sample count at par->sample_rate, or 0 if it is
+ *         unknown or exceeds INT_MAX
  */
-int64_t ff_mov_packet_samples(AVCodecParameters *par, const AVPacket *pkt,
-                              struct AVVorbisParseContext **vorbis);
+int ff_mov_packet_samples(AVCodecParameters *par, const AVPacket *pkt,
+                          struct AVVorbisParseContext **vorbis);
 
 int ff_mov_read_stsd_entries(MOVContext *c, AVIOContext *pb, int entries);
+
+/** Locate STREAMINFO in raw or native FLAC extradata for muxing. */
+const uint8_t *ff_isom_flac_streaminfo(const uint8_t *data, int64_t size);
+
+/** Read STREAMINFO from a dfLa payload, excluding the atom header. */
+int ff_isom_read_dfla(void *logctx, AVCodecParameters *par, AVIOContext *pb, int64_t size);
+
+/** Write a dfLa box from a validated FLAC STREAMINFO block. */
+int ff_isom_write_dfla(AVIOContext *pb, const uint8_t *streaminfo);
+
 void ff_mov_write_chan(AVIOContext *pb, int64_t channel_layout);
 
 #define FF_MOV_FLAG_MFRA_AUTO -1

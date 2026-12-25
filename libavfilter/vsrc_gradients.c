@@ -18,10 +18,13 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
+#include "config.h"
 #include "avfilter.h"
 #include "filters.h"
 #include "video.h"
 #include "libavutil/imgutils.h"
+#include "libavutil/bswap.h"
+#include "libavutil/intreadwrite.h"
 #include "libavutil/opt.h"
 #include "libavutil/lfg.h"
 #include "libavutil/random_seed.h"
@@ -103,17 +106,17 @@ static uint32_t lerp_color(uint8_t c0[4], uint8_t c1[4], float x)
     return (lrintf(c0[0] * y + c1[0] * x)) << 0  |
            (lrintf(c0[1] * y + c1[1] * x)) << 8  |
            (lrintf(c0[2] * y + c1[2] * x)) << 16 |
-           (lrintf(c0[3] * y + c1[3] * x)) << 24;
+           (uint32_t)lrintf(c0[3] * y + c1[3] * x) << 24;
 }
 
 static uint64_t lerp_color16(uint8_t c0[4], uint8_t c1[4], float x)
 {
     const float y = 1.f - x;
 
-    return ((uint64_t)llrintf((c0[0] * y + c1[0] * x) * 256)) << 0  |
-           ((uint64_t)llrintf((c0[1] * y + c1[1] * x) * 256)) << 16 |
-           ((uint64_t)llrintf((c0[2] * y + c1[2] * x) * 256)) << 32 |
-           ((uint64_t)llrintf((c0[3] * y + c1[3] * x) * 256)) << 48;
+    return ((uint64_t)llrintf((c0[0] * y + c1[0] * x) * 257)) << 0  |
+           ((uint64_t)llrintf((c0[1] * y + c1[1] * x) * 257)) << 16 |
+           ((uint64_t)llrintf((c0[2] * y + c1[2] * x) * 257)) << 32 |
+           ((uint64_t)llrintf((c0[3] * y + c1[3] * x) * 257)) << 48;
 }
 
 static uint32_t lerp_colors(uint8_t arr[8][4], int nb_colors, int nb_wrap_colors, float step)
@@ -122,10 +125,9 @@ static uint32_t lerp_colors(uint8_t arr[8][4], int nb_colors, int nb_wrap_colors
     int i, j;
 
     if (nb_colors == 1 || step <= 0.0) {
-        return arr[0][0] | (arr[0][1] << 8) | (arr[0][2] << 16) | (arr[0][3] << 24);
+        return AV_RL32(arr[0]);
     } else if (step >= 1.0) {
-        i = nb_colors - 1;
-        return arr[i][0] | (arr[i][1] << 8) | (arr[i][2] << 16) | (arr[i][3] << 24);
+        return AV_RL32(arr[nb_colors - 1]);
     }
 
     scl = step * (nb_wrap_colors - 1);
@@ -139,16 +141,20 @@ static uint32_t lerp_colors(uint8_t arr[8][4], int nb_colors, int nb_wrap_colors
     return lerp_color(arr[i], arr[j], scl - i);
 }
 
+static uint64_t color8to16(const uint8_t c[4])
+{
+    return (c[0] | (uint64_t)c[1] << 16 | (uint64_t)c[2] << 32 | (uint64_t)c[3] << 48) * 257;
+}
+
 static uint64_t lerp_colors16(uint8_t arr[8][4], int nb_colors, int nb_wrap_colors, float step)
 {
     float scl;
     int i, j;
 
     if (nb_colors == 1 || step <= 0.0) {
-        return ((uint64_t)arr[0][0] << 8) | ((uint64_t)arr[0][1] << 24) | ((uint64_t)arr[0][2] << 40) | ((uint64_t)arr[0][3] << 56);
+        return color8to16(arr[0]);
     } else if (step >= 1.0) {
-        i = nb_colors - 1;
-        return ((uint64_t)arr[i][0] << 8) | ((uint64_t)arr[i][1] << 24) | ((uint64_t)arr[i][2] << 40) | ((uint64_t)arr[i][3] << 56);
+        return color8to16(arr[nb_colors - 1]);
     }
 
     scl = step * (nb_wrap_colors - 1);
@@ -263,7 +269,7 @@ static int draw_gradients_slice(AVFilterContext *ctx, void *arg, int job, int nb
     for (int y = start; y < end; y++) {
         for (int x = 0; x < width; x++) {
             float factor = project(s->fx0, s->fy0, s->fx1, s->fy1, x, y, type);
-            dst[x] = lerp_colors(s->color_rgba, s->nb_colors, s->nb_colors + (type >= 2 && type <= 3), factor);
+            dst[x] = av_le2ne32(lerp_colors(s->color_rgba, s->nb_colors, s->nb_colors + (type >= 2 && type <= 3), factor));
         }
 
         dst += linesize;
@@ -287,7 +293,12 @@ static int draw_gradients_slice16(AVFilterContext *ctx, void *arg, int job, int 
     for (int y = start; y < end; y++) {
         for (int x = 0; x < width; x++) {
             float factor = project(s->fx0, s->fy0, s->fx1, s->fy1, x, y, type);
-            dst[x] = lerp_colors16(s->color_rgba, s->nb_colors, s->nb_colors + (type >= 2 && type <= 3), factor);
+            uint64_t color = lerp_colors16(s->color_rgba, s->nb_colors, s->nb_colors + (type >= 2 && type <= 3), factor);
+
+            // the first component is in the low bits and goes first in memory
+            if (HAVE_BIGENDIAN)
+                color = color << 48 | (color & 0xffff0000) << 16 | (color >> 16 & 0xffff0000) | color >> 48;
+            dst[x] = color;
         }
 
         dst += linesize;

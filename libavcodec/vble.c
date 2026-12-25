@@ -24,6 +24,7 @@
  * VBLE Decoder
  */
 
+#include "libavutil/cpu.h"
 #include "libavutil/imgutils.h"
 #include "libavutil/mem.h"
 
@@ -99,12 +100,12 @@ static void vble_restore_plane(VBLEContext *ctx, AVFrame *pic,
                 val[j] = (v >> 1) ^ -(v & 1);
             }
         }
-        if (i) {
+        if (i && width) {
             left = 0;
             left_top = dst[-stride];
             ctx->llviddsp.add_median_pred(dst, dst - stride, val,
                                           width, &left, &left_top);
-        } else {
+        } else if (!i) {
             dst[0] = val[0];
             for (j = 1; j < width; j++)
                 dst[j] = val[j] + dst[j - 1];
@@ -191,7 +192,7 @@ static av_cold int vble_decode_init(AVCodecContext *avctx)
     if (ctx->size < 0)
         return ctx->size;
 
-    ctx->val = av_malloc_array(ctx->size, sizeof(*ctx->val));
+    ctx->val = av_malloc(ctx->size + av_cpu_max_align());
 
     if (!ctx->val) {
         av_log(avctx, AV_LOG_ERROR, "Could not allocate values buffer.\n");

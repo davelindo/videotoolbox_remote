@@ -438,14 +438,6 @@ static int amf_transfer_get_formats(AVHWFramesContext *ctx,
     return 0;
 }
 
-static void amf_free_amfsurface(void *opaque, uint8_t *data)
-{
-    if(!!data){
-        AMFSurface *surface = (AMFSurface*)(data);
-        surface->pVtbl->Release(surface);
-    }
-}
-
 static int amf_transfer_data_to(AVHWFramesContext *ctx, AVFrame *dst,
                                  const AVFrame *src)
 {
@@ -463,17 +455,21 @@ static int amf_transfer_data_to(AVHWFramesContext *ctx, AVFrame *dst,
         return AVERROR(EINVAL);
 
     if (!surface) {
+        AVBufferRef *buf;
         AVHWDeviceContext   *hwdev_ctx = ctx->device_ctx;
         AVAMFDeviceContext  *amf_device_ctx = (AVAMFDeviceContext *)hwdev_ctx->hwctx;
         AMF_SURFACE_FORMAT  format = av_av_to_amf_format(ctx->sw_format);
         res = amf_device_ctx->context->pVtbl->AllocSurface(amf_device_ctx->context, AMF_MEMORY_HOST, format, dst->width, dst->height, &surface);
         AMF_RETURN_IF_FALSE(ctx, res == AMF_OK, AVERROR(ENOMEM), "AllocSurface() failed  with error %d\n", res);
+        buf = ff_amf_surface_buffer_create(ctx->device_ref, surface,
+                                           AV_BUFFER_FLAG_READONLY);
+        if (!buf) {
+            surface->pVtbl->Release(surface);
+            av_log(ctx, AV_LOG_ERROR, "Failed to wrap AMF surface in an AVBuffer.\n");
+            return AVERROR(ENOMEM);
+        }
+        dst->buf[1] = buf;
         dst->data[0] = (uint8_t *)surface;
-        dst->buf[1] = av_buffer_create((uint8_t *)surface, sizeof(surface),
-                                            amf_free_amfsurface,
-                                            NULL,
-                                            AV_BUFFER_FLAG_READONLY);
-    AMF_RETURN_IF_FALSE(ctx, !!dst->buf[1], AVERROR(ENOMEM), "av_buffer_create for amf surface failed.");
     }
 
     planes = (int)surface->pVtbl->GetPlanesCount(surface);

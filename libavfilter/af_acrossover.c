@@ -569,9 +569,8 @@ static int activate(AVFilterContext *ctx)
     AVFrame *in;
     int64_t pts;
 
-    for (int i = 0; i < ctx->nb_outputs; i++) {
-        FF_FILTER_FORWARD_STATUS_BACK_ALL(ctx->outputs[i], ctx);
-    }
+    if (ff_outlinks_forward_status_back(ctx->outputs, ctx->nb_outputs, inlink))
+        return 0;
 
     ret = ff_inlink_consume_frame(inlink, &in);
     if (ret < 0)

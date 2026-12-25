@@ -55,7 +55,6 @@
 #include "libavutil/uuid.h"
 #include "libavcodec/ac3tab.h"
 #include "libavcodec/exif.h"
-#include "libavcodec/flac.h"
 #include "libavcodec/hevc/hevc.h"
 #include "libavcodec/mpeg4audio.h"
 #include "libavcodec/mpegaudiodata.h"
@@ -1500,40 +1499,20 @@ static int mov_read_chnl(MOVContext *c, AVIOContext *pb, MOVAtom atom)
 
 static int mov_read_wfex(MOVContext *c, AVIOContext *pb, MOVAtom atom)
 {
-    AVStream *st;
+    AVStream *st = get_curr_st(c);
+    uint32_t tag;
     int ret;
 
-    st = get_curr_st(c);
     if (!st)
         return 0;
 
+    tag = st->codecpar->codec_tag;
     if ((ret = ff_get_wav_header(c->fc, pb, st->codecpar, atom.size, 0)) < 0)
         av_log(c->fc, AV_LOG_WARNING, "get_wav_header failed\n");
+    if (atom.type != MKTAG('w','f','e','x'))
+        st->codecpar->codec_tag = tag;
 
     return ret;
-}
-
-static int mov_read_adpcm_wfex(MOVContext *c, AVIOContext *pb, MOVAtom atom)
-{
-    AVStream *st = get_curr_st(c);
-    AVCodecParameters *par;
-    int ret;
-
-    if (!st || st->codecpar->codec_id != AV_CODEC_ID_ADPCM_MS)
-        return 0;
-
-    /* Keep the sample description parameters and import only the codec data. */
-    par = avcodec_parameters_alloc();
-    if (!par)
-        return AVERROR(ENOMEM);
-    ret = ff_get_wav_header(c->fc, pb, par, atom.size, 0);
-    if (ret >= 0 && par->codec_id == AV_CODEC_ID_ADPCM_MS && par->extradata_size) {
-        FFSWAP(uint8_t *, st->codecpar->extradata, par->extradata);
-        FFSWAP(int, st->codecpar->extradata_size, par->extradata_size);
-    }
-    avcodec_parameters_free(&par);
-    /* The box is optional: a malformed one keeps the description. */
-    return ret == AVERROR(ENOMEM) ? ret : 0;
 }
 
 static int mov_read_clap(MOVContext *c, AVIOContext *pb, MOVAtom atom)
@@ -3741,14 +3720,17 @@ static int mov_finalize_stsd_codec(MOVContext *c, AVIOContext *pb,
         st->codecpar->codec_type = AVMEDIA_TYPE_AUDIO;
         break;
     case AV_CODEC_ID_ILBC:
+    case AV_CODEC_ID_QDM2:
+    case AV_CODEC_ID_QDMC:
         st->codecpar->frame_size = sc->samples_per_frame;
         av_fallthrough;
     case AV_CODEC_ID_GSM:
+    case AV_CODEC_ID_ADPCM_G726:
     case AV_CODEC_ID_ADPCM_MS:
+    case AV_CODEC_ID_ADPCM_IMA_QT:
     case AV_CODEC_ID_ADPCM_IMA_WAV:
     case AV_CODEC_ID_MACE3:
     case AV_CODEC_ID_MACE6:
-    case AV_CODEC_ID_QDM2:
         st->codecpar->block_align = sc->bytes_per_frame;
         break;
     case AV_CODEC_ID_ALAC:
@@ -5705,6 +5687,7 @@ static int mov_build_index(MOVContext *mov, AVStream *st)
                        size, samples);
 
                 current_offset += size;
+                stream_size += size;
                 if (current_dts > INT64_MAX - samples)
                     return 0;
                 current_dts += samples;
@@ -5716,6 +5699,8 @@ static int mov_build_index(MOVContext *mov, AVStream *st)
         if (ret < 0)
             goto fail;
     }
+    if (sc->stsz_sample_size > 0) /* not counted in mov_read_stsz() */
+        sc->data_size = stream_size;
 
     // Update start time of the stream.
     if (st->start_time == AV_NOPTS_VALUE && st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && sti->nb_index_entries > 0) {
@@ -9355,43 +9340,20 @@ static int mov_read_tenc(MOVContext *c, AVIOContext *pb, MOVAtom atom)
 
 static int mov_read_dfla(MOVContext *c, AVIOContext *pb, MOVAtom atom)
 {
-    AVStream *st;
-    int last, type, size, ret;
-    uint8_t buf[4];
+    AVCodecParameters *par;
+    int ret;
 
     if (c->fc->nb_streams < 1)
         return 0;
-    st = c->fc->streams[c->fc->nb_streams-1];
-
-    if ((uint64_t)atom.size > (1<<30) || atom.size < 42)
+    if (atom.size > (1<<30))
         return AVERROR_INVALIDDATA;
 
-    /* Check FlacSpecificBox version. */
-    if (avio_r8(pb) != 0)
-        return AVERROR_INVALIDDATA;
-
-    avio_rb24(pb); /* Flags */
-
-    if (avio_read(pb, buf, sizeof(buf)) != sizeof(buf)) {
-        av_log(c->fc, AV_LOG_ERROR, "failed to read FLAC metadata block header\n");
-        return pb->error < 0 ? pb->error : AVERROR_INVALIDDATA;
-    }
-    flac_parse_block_header(buf, &last, &type, &size);
-
-    if (type != FLAC_METADATA_TYPE_STREAMINFO || size != FLAC_STREAMINFO_SIZE) {
-        av_log(c->fc, AV_LOG_ERROR, "STREAMINFO must be first FLACMetadataBlock\n");
-        return AVERROR_INVALIDDATA;
-    }
-
-    ret = ff_get_extradata(c->fc, st->codecpar, pb, size);
+    par = c->fc->streams[c->fc->nb_streams-1]->codecpar;
+    ret = ff_isom_read_dfla(c->fc, par, pb, atom.size);
     if (ret < 0)
         return ret;
 
-    st->codecpar->sample_rate = ff_mov_audio_sample_rate(st->codecpar);
-
-    if (!last)
-        av_log(c->fc, AV_LOG_WARNING, "non-STREAMINFO FLACMetadataBlock(s) ignored\n");
-
+    par->sample_rate = ff_mov_audio_sample_rate(par);
     return 0;
 }
 
@@ -11348,7 +11310,6 @@ static const MOVParseTableEntry mov_default_parse_table[] = {
 { MKTAG('d','d','t','s'), mov_read_ddts }, /* DTS audio descriptor */
 { MKTAG('w','i','d','e'), mov_read_wide }, /* place holder */
 { MKTAG('w','f','e','x'), mov_read_wfex },
-{ MKTAG('m','s', 0 , 2 ), mov_read_adpcm_wfex }, /* MS ADPCM WAVEFORMATEX in wave */
 { MKTAG('c','m','o','v'), mov_read_cmov },
 { MKTAG('c','h','a','n'), mov_read_chan }, /* channel layout from quicktime */
 { MKTAG('c','h','n','l'), mov_read_chnl }, /* channel layout from ISO-14496-12 */
@@ -11484,6 +11445,11 @@ static int mov_read_default(MOVContext *c, AVIOContext *pb, MOVAtom atom)
                 parse = mov_default_parse_table[i].parse;
                 break;
             }
+
+        /* WAVEFORMATEX of the Microsoft format tags */
+        if (!parse && atom.type == MKTAG('w','a','v','e') &&
+            (a.type & 0xFFFF) == MKTAG('m','s',0,0))
+            parse = mov_read_wfex;
 
         // container is user data
         if (!parse && (atom.type == MKTAG('u','d','t','a') ||
@@ -13781,7 +13747,7 @@ static int mov_read_header(AVFormatContext *s)
         for (i = 0; i < s->nb_streams; i++) {
             AVStream *st = s->streams[i];
             MOVStreamContext *sc = st->priv_data;
-            if (sc->duration_for_fps > 0) {
+            if (sc->duration_for_fps > 0 && sc->data_size > 0) {
                 /* Akin to sc->data_size * 8 * sc->time_scale / sc->duration_for_fps but accounting for overflows. */
                 st->codecpar->bit_rate = av_rescale(sc->data_size, ((int64_t) sc->time_scale) * 8, sc->duration_for_fps);
                 if (st->codecpar->bit_rate == INT64_MIN) {
@@ -14077,8 +14043,9 @@ static int mov_audio_trim(MOVContext *mov, AVStream *st, AVPacket *pkt,
     }
     if (!ends || rate <= 0)
         return 0;
-    /* A sample decodes to at least its duration, also when it cannot be parsed. */
-    full = FFMAX(full, av_rescale_rnd(duration, rate, sc->time_scale, AV_ROUND_DOWN));
+    /* A short final block can occupy a full slot in the sample table. */
+    if (!full || !ff_mov_has_variable_frame_size(st->codecpar->codec_id))
+        full = FFMAX(full, av_rescale_rnd(duration, rate, sc->time_scale, AV_ROUND_DOWN));
     if (full <= 0)
         return 0;
 
@@ -15059,24 +15026,15 @@ static int64_t mov_get_skip_samples(AVStream *st, int sample)
 }
 
 static int64_t mov_seek_anchor(const AVStream *st, AVRational time_base,
-                               int64_t dts, int64_t pts, int preroll)
+                               int64_t dts, int64_t pts)
 {
-    const AVCodecParameters *par = st->codecpar;
-    int64_t delay = 0;
-
-    if (par->codec_type == AVMEDIA_TYPE_AUDIO && pts > dts) {
-        /* A seek with explicit preroll has already moved the primary DTS. */
-        if (preroll || par->seek_preroll <= 0 || par->sample_rate <= 0)
-            pts = dts;
-        else
-            delay = av_rescale_q_rnd(par->seek_preroll, (AVRational){ 1, par->sample_rate },
-                                     st->time_base, AV_ROUND_UP);
-    }
-    if (pts == dts)
+    /* Audio starts with the key in decode order, which leaves its decoder
+     * the reordering delay as history before the first picture. */
+    if (pts == dts || st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO)
         return av_rescale_q(dts, time_base, st->time_base);
 
     /* Rounding the PTS up can skip a cue still active at the seek point. */
-    return av_sat_sub64(av_rescale_q_rnd(pts, time_base, st->time_base, AV_ROUND_DOWN), delay);
+    return av_rescale_q_rnd(pts, time_base, st->time_base, AV_ROUND_DOWN);
 }
 
 static int mov_read_seek(AVFormatContext *s, int stream_index, int64_t sample_time, int flags)
@@ -15138,7 +15096,7 @@ static int mov_read_seek(AVFormatContext *s, int stream_index, int64_t sample_ti
                 continue;
 
             mc->next_root_atom = 0;
-            timestamp = mov_seek_anchor(st, time_base, seek_dts, seek_pts, si->seek_has_preroll_flag);
+            timestamp = mov_seek_anchor(st, time_base, seek_dts, seek_pts);
             /* the video search takes a presentation time, undo its offset */
             if (seek_pts == seek_dts && seek_type == AVMEDIA_TYPE_VIDEO && st->codecpar->codec_type == seek_type)
                 timestamp = av_sat_add64(timestamp, av_sat_add64(sc->min_corrected_pts, sc->dts_shift));
