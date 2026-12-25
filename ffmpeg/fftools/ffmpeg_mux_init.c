@@ -4508,7 +4508,9 @@ int of_open(const OptionsContext *o, const char *filename, Scheduler *sch)
     of->start_time     = o->start_time;
 
     mux->limit_filesize    = o->limit_filesize;
-    av_dict_copy(&mux->opts, o->g->format_opts, 0);
+    err = av_dict_copy(&mux->opts, o->g->format_opts, 0);
+    if (err < 0)
+        return err;
 
     if (!strcmp(filename, "-"))
         filename = "pipe:";

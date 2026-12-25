@@ -274,6 +274,12 @@ static void remap1_##bits##bit_line_c(uint8_t *dst, int width, const uint8_t *co
 DEFINE_REMAP1_LINE( 8, 1)
 DEFINE_REMAP1_LINE(16, 2)
 
+static void clip_line(uint16_t *dst, int width, uint16_t max_value)
+{
+    for (int x = 0; x < width; x++)
+        dst[x] = FFMIN(dst[x], max_value);
+}
+
 /**
  * Generate remapping function with a given window size and pixel depth.
  *
@@ -288,6 +294,9 @@ static int remap##ws##_##bits##bit_slice(AVFilterContext *ctx, void *arg, int jo
     const SliceXYRemap *r = &s->slice_remap[jobnr];                                                        \
     const AVFrame *in = td->in;                                                                            \
     AVFrame *out = td->out;                                                                                \
+    /* linear can only overshoot above 12 bits */                                                          \
+    const int clip = bits > 8 && ws > 1 && s->max_value < UINT16_MAX &&                                    \
+                     (ws > 2 || s->max_value > 4095);                                                      \
                                                                                                            \
     av_assert1(s->nb_planes <= AV_VIDEO_MAX_PLANES);                                                       \
                                                                                                            \
@@ -318,6 +327,8 @@ static int remap##ws##_##bits##bit_slice(AVFilterContext *ctx, void *arg, int jo
                 const int16_t *const ker = r->ker[map] + (y - slice_start) * (int64_t)uv_linesize * ws * ws;\
                                                                                                            \
                 s->remap_line(dst + y * out_linesize, width, src, in_linesize, u, v, ker);                 \
+                if (clip)                                                                                  \
+                    clip_line((uint16_t *)(dst + y * out_linesize), width, s->max_value);                  \
             }                                                                                              \
                                                                                                            \
             for (int y = slice_start; y < slice_end && mask; y++) {                                        \
@@ -4357,6 +4368,7 @@ static int config_output(AVFilterLink *outlink)
     int in_offset_h, in_offset_w;
     int out_offset_h, out_offset_w;
     float hf, wf;
+    float fov_x, fov_y;
     int (*prepare_out)(AVFilterContext *ctx);
     int have_alpha;
 
@@ -4482,9 +4494,6 @@ static int config_output(AVFilterLink *outlink)
         FFMIN(s->in_offset_h[1],
               AV_CEIL_RSHIFT(inlink->h, desc->log2_chroma_h) - s->inplaneheight[1]);
 
-    s->in_width = s->inplanewidth[0];
-    s->in_height = s->inplaneheight[0];
-
     switch (s->in) {
     case CYLINDRICAL:
     case FLAT:
@@ -4509,27 +4518,24 @@ static int config_output(AVFilterLink *outlink)
     if (s->iv_fov == 0.f)
         s->iv_fov = default_iv_fov;
 
+    if (s->in_transpose)
+        FFSWAP(int, w, h);
+
     if (s->id_fov > 0.f)
         fov_from_dfov(s->in, s->id_fov, w, h, &s->ih_fov, &s->iv_fov);
 
-    if (s->in_transpose)
-        FFSWAP(int, s->in_width, s->in_height);
-
     // The remap code stores input coordinates in int16_t
-    if (s->in_width < 1 || s->in_width > INT16_MAX ||
-        s->in_height < 1 || s->in_height > INT16_MAX) {
+    if (w < 1 || w > INT16_MAX || h < 1 || h > INT16_MAX) {
         av_log(ctx, AV_LOG_ERROR,
                "Input dimensions %dx%d are outside the allowed range [1, %d].\n",
-               s->in_width, s->in_height, INT16_MAX);
+               w, h, INT16_MAX);
         return AVERROR(EINVAL);
     }
 
     {
         int min_w, min_h;
-        const int pw = s->in_transpose ? AV_CEIL_RSHIFT(h, desc->log2_chroma_h)
-                                       : AV_CEIL_RSHIFT(w, desc->log2_chroma_w);
-        const int ph = s->in_transpose ? AV_CEIL_RSHIFT(w, desc->log2_chroma_w)
-                                       : AV_CEIL_RSHIFT(h, desc->log2_chroma_h);
+        const int pw = s->in_transpose ? s->inplaneheight[1] : s->inplanewidth[1];
+        const int ph = s->in_transpose ? s->inplanewidth[1] : s->inplaneheight[1];
 
         projection_min_size(s->in, &min_w, &min_h);
         if (pw < min_w || ph < min_h) {
@@ -4854,18 +4860,20 @@ static int config_output(AVFilterLink *outlink)
     }
 
     // Override resolution with user values if specified
+    fov_x = s->out_transpose ? s->v_fov : s->h_fov;
+    fov_y = s->out_transpose ? s->h_fov : s->v_fov;
     if (s->width > 0 && s->height <= 0 && s->h_fov > 0.f && s->v_fov > 0.f &&
         s->out == FLAT && s->d_fov == 0.f) {
         w = s->width;
         err = get_output_dimension(ctx, "height",
-                                   w / tanf(s->h_fov * M_PI / 360.f) * tanf(s->v_fov * M_PI / 360.f), &h);
+                                   w / tanf(fov_x * M_PI / 360.f) * tanf(fov_y * M_PI / 360.f), &h);
         if (err < 0)
             return err;
     } else if (s->width <= 0 && s->height > 0 && s->h_fov > 0.f && s->v_fov > 0.f &&
         s->out == FLAT && s->d_fov == 0.f) {
         h = s->height;
         err = get_output_dimension(ctx, "width",
-                                   h / tanf(s->v_fov * M_PI / 360.f) * tanf(s->h_fov * M_PI / 360.f), &w);
+                                   h / tanf(fov_y * M_PI / 360.f) * tanf(fov_x * M_PI / 360.f), &w);
         if (err < 0)
             return err;
     } else if (s->width > 0 && s->height > 0) {
@@ -4877,9 +4885,6 @@ static int config_output(AVFilterLink *outlink)
     } else {
         if (s->out_transpose)
             FFSWAP(int, w, h);
-
-        if (s->in_transpose)
-            FFSWAP(int, w, h);
     }
 
     if (w < 1 || w > INT16_MAX || h < 1 || h > INT16_MAX) {
@@ -4887,6 +4892,18 @@ static int config_output(AVFilterLink *outlink)
                "Output dimensions %dx%d are outside the allowed range [1, %d].\n",
                w, h, INT16_MAX);
         return AVERROR(EINVAL);
+    }
+
+    /* Keep derived stereo view boundaries on the chroma grid. */
+    if (!s->width && s->out_stereo == STEREO_SBS &&
+        (s->height ? s->out_transpose : s->in_transpose)) {
+        const int mask = (1 << desc->log2_chroma_w) - 1;
+        w = FFMIN(w + mask, INT16_MAX) & ~mask;
+    }
+    if (!s->height && s->out_stereo == STEREO_TB &&
+        (s->width ? s->out_transpose : s->in_transpose)) {
+        const int mask = (1 << desc->log2_chroma_h) - 1;
+        h = FFMIN(h + mask, INT16_MAX) & ~mask;
     }
 
     s->width  = w;
@@ -4917,7 +4934,8 @@ static int config_output(AVFilterLink *outlink)
         s->v_fov = default_v_fov;
 
     if (s->d_fov > 0.f)
-        fov_from_dfov(s->out, s->d_fov, w, h, &s->h_fov, &s->v_fov);
+        fov_from_dfov(s->out, s->d_fov, s->out_transpose ? h : w,
+                      s->out_transpose ? w : h, &s->h_fov, &s->v_fov);
 
     if (prepare_out) {
         err = prepare_out(ctx);
@@ -4969,6 +4987,8 @@ static int config_output(AVFilterLink *outlink)
 
     outlink->h = h;
     outlink->w = w;
+    if (s->in_transpose != s->out_transpose && inlink->sample_aspect_ratio.num)
+        outlink->sample_aspect_ratio = av_inv_q(inlink->sample_aspect_ratio);
 
     s->nb_threads = FFMIN(outlink->h, ff_filter_get_nb_threads(ctx));
     s->nb_planes = av_pix_fmt_count_planes(inlink->format);
@@ -5018,6 +5038,8 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
         return AVERROR(ENOMEM);
     }
     av_frame_copy_props(out, in);
+    if (s->in_transpose != s->out_transpose && in->sample_aspect_ratio.num)
+        out->sample_aspect_ratio = av_inv_q(in->sample_aspect_ratio);
 
     td.in = in;
     td.out = out;

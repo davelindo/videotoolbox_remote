@@ -191,7 +191,7 @@ static void premultiply16(const uint8_t *mmsrc, const uint8_t *aasrc,
 
     for (y = 0; y < h; y++) {
         for (x = 0; x < w; x++) {
-            dst[x] = (msrc[x] * asrc[x] + half) >> shift;
+            dst[x] = ((unsigned)msrc[x] * asrc[x] + half) >> shift;
         }
 
         dst  += dlinesize / 2;
@@ -538,7 +538,7 @@ static int filter_frame(AVFilterContext *ctx,
     PreMultiplyContext *s = ctx->priv;
     AVFilterLink *outlink = ctx->outputs[0];
 
-    if (ctx->is_disabled || outlink->alpha_mode == base->alpha_mode) {
+    if (ctx->is_disabled || (s->inplace && outlink->alpha_mode == base->alpha_mode)) {
         *out = av_frame_clone(base);
         if (!*out)
             return AVERROR(ENOMEM);
