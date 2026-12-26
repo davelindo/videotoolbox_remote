@@ -2570,6 +2570,7 @@ SYSTEM_FUNCS="
     usleep
     UTGetOSTypeFromString
     VirtualAlloc
+    VirtualAllocFromApp
 "
 
 SYSTEM_LIBRARIES="
@@ -3945,7 +3946,7 @@ av1_demuxer_select="av1_frame_merge_bsf av1_parser"
 avi_demuxer_select="riffdec"
 avi_muxer_select="riffenc"
 avif_muxer_select="mov_muxer"
-caf_demuxer_select="iso_media"
+caf_demuxer_select="iso_media riffdec"
 caf_muxer_select="iso_media"
 dash_muxer_select="mp4_muxer"
 dash_demuxer_deps="libxml2"
@@ -4001,6 +4002,7 @@ mp4_muxer_select="mov_muxer"
 mpegts_demuxer_select="iso_media"
 mpegts_muxer_select="ac3_parser adts_muxer latm_muxer h264_mp4toannexb_bsf hevc_mp4toannexb_bsf vvc_mp4toannexb_bsf"
 mpegtsraw_demuxer_select="mpegts_demuxer"
+mxf_demuxer_select="smpte_436m"
 mxf_muxer_select="iso_writer pcm_rechunk_bsf rangecoder"
 mxf_muxer_suggest="eia608_to_smpte436m_bsf"
 mxf_d10_muxer_select="mxf_muxer"
@@ -7037,7 +7039,6 @@ check_func_headers windows.h SetConsoleTextAttribute
 check_func_headers windows.h SetConsoleCtrlHandler
 check_func_headers windows.h SetDllDirectory
 check_func_headers windows.h Sleep
-check_func_headers windows.h VirtualAlloc
 check_func_headers glob.h glob
 
 if enabled xlib; then
@@ -7742,6 +7743,12 @@ test_cpp <<EOF && enable uwp
 #error no family set
 #endif
 EOF
+
+if enabled uwp; then
+    check_func_headers windows.h VirtualAllocFromApp
+else
+    check_func_headers windows.h VirtualAlloc
+fi
 
 mediafoundation_extralibs="-lmfuuid -lole32 -lstrmiids"
 

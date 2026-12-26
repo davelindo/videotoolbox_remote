@@ -21,15 +21,20 @@
 
 #include "libavutil/avstring.h"
 #include "libavutil/bprint.h"
+#include "libavutil/dovi_meta.h"
 #include "libavutil/intreadwrite.h"
 #include "libavutil/rational.h"
+
+#include "libavcodec/internal.h"
 
 #include "av1.h"
 #include "avc.h"
 #include "avformat.h"
 #include "hevc.h"
 #include "internal.h"
+#include "isom.h"
 #include "lcevc.h"
+#include "nal.h"
 #include "vpcc.h"
 
 static const struct codec_string {
@@ -41,6 +46,7 @@ static const struct codec_string {
     { AV_CODEC_ID_VORBIS, "vorbis" },
     { AV_CODEC_ID_OPUS, "opus" },
     { AV_CODEC_ID_FLAC, "flac" },
+    { AV_CODEC_ID_ALAC, "alac" },
     { AV_CODEC_ID_NONE }
 };
 
@@ -74,10 +80,21 @@ static int set_hevc_codec_str(const AVCodecParameters *par, AVBPrint *out)
     int constraint_bytes = 6;
     int ret;
 
-    if (par->codec_tag != MKTAG('h','v','c','1') &&
-        par->codec_tag != MKTAG('h','e','v','1'))
-        return AVERROR(EINVAL);
-    if (!par->extradata)
+    if (par->codec_tag == MKTAG('d','v','h','1') ||
+        par->codec_tag == MKTAG('d','v','h','e')) {
+        const AVPacketSideData *sd =
+            av_packet_side_data_get(par->coded_side_data, par->nb_coded_side_data,
+                                    AV_PKT_DATA_DOVI_CONF);
+        const AVDOVIDecoderConfigurationRecord *dovi;
+
+        if (!sd)
+            return AVERROR_INVALIDDATA;
+        dovi = (const AVDOVIDecoderConfigurationRecord *)sd->data;
+        av_bprintf(out, "%s.%02d.%02d", av_fourcc2str(par->codec_tag),
+                   dovi->dv_profile, dovi->dv_level);
+        return 0;
+    }
+    if (!par->extradata_size)
         return AVERROR(EINVAL);
 
     ret = ff_hevc_get_profile_tier_level(&ptl, par->extradata,
@@ -96,7 +113,7 @@ static int set_hevc_codec_str(const AVCodecParameters *par, AVBPrint *out)
     compatibility = ((compatibility & 0x00FF00FFU) << 8) | ((compatibility >> 8) & 0x00FF00FFU);
     compatibility = (compatibility << 16) | (compatibility >> 16);
 
-    av_bprintf(out, "%s.", av_fourcc2str(par->codec_tag));
+    av_bprintf(out, "%s.", par->codec_tag == MKTAG('h','e','v','1') ? "hev1" : "hvc1");
     /* general_profile_space 1 to 3 is a letter A to C before the profile */
     if (ptl.profile_space)
         av_bprint_chars(out, 'A' + ptl.profile_space - 1, 1);
@@ -113,16 +130,41 @@ static int set_hevc_codec_str(const AVCodecParameters *par, AVBPrint *out)
     return 0;
 }
 
-int ff_make_codec_str(void *logctx, const AVCodecParameters *par,
+/** Find the profile and level bytes in avcC or in the SPS of Annex B data. */
+static const uint8_t *h264_profile_level(const uint8_t *p, int size)
+{
+    const uint8_t *end;
+
+    if (size < 4)
+        return NULL;
+    if (p[0] == 0x01)
+        return p + 1;
+    end = p + size;
+    for (p = ff_nal_find_startcode(p, end); p < end; p = ff_nal_find_startcode(p, end)) {
+        while (p < end && !*p++);
+        if (end - p >= 4 && (*p & 0x1F) == 7)
+            return p + 1;
+    }
+    return NULL;
+}
+
+int ff_make_codec_str(AVFormatContext *s, const AVCodecParameters *par,
                       const AVRational *frame_rate, struct AVBPrint *out)
 {
+    void *logctx = s;
+    int is_isobmff = s && s->oformat &&
+                    av_match_name(s->oformat->name, "mov,mp4,ismv,ipod,3gp,3g2,psp");
     int i;
 
     // common Webm codecs are not part of RFC 6381
+    // The mp4a sample entry requires additional object-type signaling.
     for (i = 0; codecs[i].id != AV_CODEC_ID_NONE; i++)
         if (codecs[i].id == par->codec_id) {
             if (codecs[i].id == AV_CODEC_ID_VP9) {
                 set_vp9_codec_str(logctx, par, frame_rate, out);
+            } else if (is_isobmff && par->codec_tag &&
+                       par->codec_tag != MKTAG('m', 'p', '4', 'a')) {
+                av_bprintf(out, "%s", av_fourcc2str(par->codec_tag));
             } else {
                 av_bprintf(out, "%s", codecs[i].str);
             }
@@ -131,27 +173,15 @@ int ff_make_codec_str(void *logctx, const AVCodecParameters *par,
 
     if (par->codec_id == AV_CODEC_ID_H264) {
         // RFC 6381
-        uint8_t *data = par->extradata;
-        if (data) {
-            const uint8_t *p;
-
-            if (AV_RB32(data) == 0x01 && (data[4] & 0x1F) == 7)
-                p = &data[5];
-            else if (AV_RB24(data) == 0x01 && (data[3] & 0x1F) == 7)
-                p = &data[4];
-            else if (data[0] == 0x01)  /* avcC */
-                p = &data[1];
-            else
-                return AVERROR(EINVAL);
-            /* avc3 differs from avc1 by where the parameter sets are
-             * stored; the profile and level part is the same
-             * (ISO/IEC 14496-15) */
-            av_bprintf(out, "%s.%02x%02x%02x",
-                       par->codec_tag == MKTAG('a','v','c','3') ? "avc3" : "avc1",
-                       p[0], p[1], p[2]);
-        } else {
+        const uint8_t *p = h264_profile_level(par->extradata, par->extradata_size);
+        if (!p)
             return AVERROR(EINVAL);
-        }
+        /* avc3 differs from avc1 by where the parameter sets are
+         * stored; the profile and level part is the same
+         * (ISO/IEC 14496-15) */
+        av_bprintf(out, "%s.%02x%02x%02x",
+                   par->codec_tag == MKTAG('a','v','c','3') ? "avc3" : "avc1",
+                   p[0], p[1], p[2]);
     } else if (par->codec_id == AV_CODEC_ID_HEVC) {
         return set_hevc_codec_str(par, out);
     } else if (par->codec_id == AV_CODEC_ID_LCEVC) {
@@ -179,6 +209,9 @@ int ff_make_codec_str(void *logctx, const AVCodecParameters *par,
                        seq.chroma_subsampling_x, seq.chroma_subsampling_y, seq.chroma_sample_position,
                        seq.color_primaries, seq.transfer_characteristics, seq.matrix_coefficients,
                        seq.color_range);
+    } else if (par->codec_id == AV_CODEC_ID_MPEG2VIDEO) {
+        // RFC 6381
+        av_bprintf(out, "mp4v.%02x", ff_mp4_mpeg2_object_type(par->profile));
     } else if (par->codec_id == AV_CODEC_ID_MPEG4) {
         // RFC 6381
         av_bprintf(out, "mp4v.20");
@@ -196,6 +229,11 @@ int ff_make_codec_str(void *logctx, const AVCodecParameters *par,
             aot = par->extradata[0] >> 3;
             if (aot == 31)
                 aot = ((AV_RB16(par->extradata) >> 5) & 0x3f) + 32;
+            // The decoded profile can reveal implicit SBR or PS.
+            if ((aot == 2 || aot == 5) &&
+                (par->profile == AV_PROFILE_AAC_HE ||
+                 par->profile == AV_PROFILE_AAC_HE_V2))
+                aot = par->profile + 1;
         } else if (par->profile != AV_PROFILE_UNKNOWN)
             aot = par->profile + 1;
         av_bprintf(out, "mp4a.40.%d", aot);
@@ -204,9 +242,76 @@ int ff_make_codec_str(void *logctx, const AVCodecParameters *par,
     } else if (par->codec_id == AV_CODEC_ID_EAC3) {
         av_bprintf(out, "ec-3");
     } else {
-        return AVERROR(EINVAL);
+        return AVERROR_PATCHWELCOME;
     }
     return 0;
+}
+
+/* The MP4 muxer matches the tag without case and writes its own spelling. */
+static AVCodecParameters segment_codecpar(const AVFormatContext *child, const AVStream *st)
+{
+    const AVCodecTag *const *tags = child->oformat->codec_tag;
+    AVCodecParameters par = *st->codecpar;
+
+    for (int i = 0; tags && tags[i]; i++)
+        for (const AVCodecTag *t = tags[i]; t->id != AV_CODEC_ID_NONE; t++)
+            if (t->id == par.codec_id && ff_toupper4(t->tag) == ff_toupper4(par.codec_tag))
+                par.codec_tag = t->tag;
+    /* MPEG-TS has no tags, so DVH1 is dvh1 there too. */
+    if (!tags)
+        par.codec_tag |= 0x20202020;
+    return par;
+}
+
+int ff_check_segment_codec(AVFormatContext *child, const AVStream *st)
+{
+    const AVCodecParameters par = segment_codecpar(child, st);
+    AVBPrint buf;
+    int ret;
+
+    av_bprint_init(&buf, 0, AV_BPRINT_SIZE_COUNT_ONLY);
+    ret = ff_make_codec_str(NULL, &par, NULL, &buf);
+    /* The first packet can bring missing extradata. */
+    if (ret >= 0 || !par.extradata_size && ret == AVERROR(EINVAL))
+        return 0;
+    av_log(child, AV_LOG_ERROR, "No codec string for %s\n", avcodec_get_name(par.codec_id));
+    return ret;
+}
+
+int ff_make_segment_codec_str(AVFormatContext *child, const AVStream *st,
+                              const AVPacket *pkt, const AVRational *frame_rate,
+                              char *str, int size)
+{
+    AVCodecParameters par = segment_codecpar(child, st);
+    AVBPrint buf;
+    int ret;
+
+    /* As in the MP4 muxer, an empty packet can replace the configuration. */
+    if (pkt && (!par.extradata_size || !pkt->size)) {
+        size_t len;
+        uint8_t *side = av_packet_get_side_data(pkt, AV_PKT_DATA_NEW_EXTRADATA, &len);
+        if (side) {
+            par.extradata      = side;
+            par.extradata_size = len;
+        /* Some encoders only write the parameter sets in-band. */
+        } else if (!par.extradata_size && par.codec_type == AVMEDIA_TYPE_VIDEO) {
+            par.extradata      = pkt->data;
+            par.extradata_size = pkt->size;
+        }
+        if (!pkt->size && !par.extradata_size)
+            return 0;
+    }
+
+    av_bprint_init_for_buffer(&buf, str, size);
+    ret = ff_make_codec_str(child, &par, frame_rate, &buf);
+    if (ret >= 0 && !av_bprint_is_complete(&buf))
+        ret = AVERROR(ENOSPC);
+    if (ret >= 0)
+        return 0;
+
+    str[0] = '\0';
+    av_log(child, AV_LOG_ERROR, "No codec string for %s\n", avcodec_get_name(par.codec_id));
+    return ret;
 }
 
 int av_mime_codec_str(const AVCodecParameters *par,

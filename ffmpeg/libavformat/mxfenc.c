@@ -124,6 +124,7 @@ typedef struct MXFStreamContext {
     int frame_size;          ///< frame size in bytes
     int element_size;        ///< KAG aligned element size, constant for PCM and CBE
     int seq_closed_gop;      ///< all gops in sequence are closed, used in mpeg-2 descriptor
+    int long_gop;            ///< p or b pictures are present, used in mpeg-2 descriptor
     int max_gop;             ///< maximum gop size, used by mpeg-2 descriptor
     int b_picture_count;     ///< maximum number of consecutive b pictures, used in mpeg-2 descriptor
     int low_delay;           ///< low delay, used in mpeg-2 descriptor
@@ -133,6 +134,7 @@ typedef struct MXFStreamContext {
     enum MXFMetadataSetType sub_descriptor;
     const UID *picture_descriptor_key;
     int cid;                 ///< compression id, used by dnxhd
+    uint8_t avc_intra_header[512]; ///< access unit delimiter, SPS and PPS of the first AVC-Intra frame
     int color_warned;        ///< unsupported color properties have been reported
     /* color properties found in the essence bitstream, unspecified if absent */
     enum AVColorPrimaries color_primaries;
@@ -566,6 +568,14 @@ static void klv_encode_ber4_length(AVIOContext *pb, int len)
 {
     avio_w8(pb, 0x80 + 3);
     avio_wb24(pb, len);
+}
+
+// 4-byte BER length, or 8-byte when the length does not fit in 24 bits.
+// The frame wrapped FFV1, AVC and ANC mappings only have 4-byte lengths, larger
+// elements are an extension: a truncated length would break the file.
+static int klv_ber_length_size(unsigned len)
+{
+    return len > 0xFFFFFF ? 8 : 4;
 }
 
 static void klv_encode_ber8_length(AVIOContext *pb, uint64_t len)
@@ -2095,11 +2105,11 @@ static unsigned klv_fill_size(uint64_t size)
         return pad & (KAG_SIZE-1);
 }
 
-// KAG-aligned size including the 16-byte key and 4-byte BER length,
+// KAG-aligned size including the 16-byte key and the BER length,
 // and the fill KLV that always follows, ST 379-2 8.3.
 static unsigned mxf_element_size(unsigned payload)
 {
-    return FFALIGN(16 + 4 + payload + 16 + 4, KAG_SIZE);
+    return FFALIGN(16 + klv_ber_length_size(payload) + payload + 16 + 4, KAG_SIZE);
 }
 
 /**
@@ -2129,16 +2139,16 @@ static int mxf_index_delta_count(AVFormatContext *s)
     return s->nb_streams + !IS_OPATOM(s);
 }
 
-static int mxf_check_frame_offset(AVFormatContext *s, int offset)
+// Clip an index entry offset to 8 bits, setting the out of range flag if needed.
+static int mxf_clip_frame_offset(AVFormatContext *s, MXFIndexEntry *ie, int offset)
 {
-    if (offset >= INT8_MIN && offset <= INT8_MAX)
-        return 0;
+    int clipped = av_clip_int8(offset);
 
-    av_log(s, AV_LOG_ERROR, "Current implementation requires frame offset (%d) "
-            "to be within the range of [%d,%d]. Please reduce encoder GOP size, "
-            "or add support for wider frame offset ranges.\n",
-            offset, INT8_MIN, INT8_MAX);
-    return AVERROR_PATCHWELCOME;
+    // the flag is not defined by the FFV1 mapping, so its key frame offsets
+    // are inexact after 128 frames
+    if (clipped != offset && s->streams[0]->codecpar->codec_id != AV_CODEC_ID_FFV1)
+        ie->flags |= 0x08;
+    return clipped;
 }
 
 // Fixed local tags and DeltaEntryArray, excluding the KLV key and length.
@@ -2240,19 +2250,18 @@ static void mxf_write_klv_fill(AVFormatContext *s)
     }
 }
 
-static int mxf_write_index_table_segment(AVFormatContext *s)
+static void mxf_write_index_table_segment(AVFormatContext *s)
 {
     MXFContext *mxf = s->priv_data;
     AVIOContext *pb = s->pb;
     int i, j;
     int key_index = mxf->last_key_index;
     int prev_non_b_picture = 0;
-    int err;
 
     av_log(s, AV_LOG_DEBUG, "edit units count %d\n", mxf->edit_units_count);
 
     if (!mxf->edit_units_count && !mxf->edit_unit_byte_count)
-        return 0;
+        return;
 
     if (mxf->edit_unit_byte_count) {
         mxf_write_index_table_segment_header(s, mxf->last_indexed_edit_unit, 0);
@@ -2275,7 +2284,7 @@ static int mxf_write_index_table_segment(AVFormatContext *s)
             }
 
             if (!(mxf->index_entries[i].flags & 0x33)) { // I-frame
-                sc->max_gop = FFMAX(sc->max_gop, i - mxf->last_key_index);
+                sc->max_gop = FFMAX(sc->max_gop, i - key_index);
                 mxf->last_key_index = key_index;
                 key_index = i;
             }
@@ -2289,26 +2298,20 @@ static int mxf_write_index_table_segment(AVFormatContext *s)
                     }
                     if (j == mxf->edit_units_count)
                         av_log(s, AV_LOG_WARNING, "missing frames\n");
-                    temporal_offset = j - key_index - pic_num_in_gop;
-                    err = mxf_check_frame_offset(s, temporal_offset);
-                    if (err < 0)
-                        return err;
+                    temporal_offset = mxf_clip_frame_offset(s, &mxf->index_entries[i],
+                                                            j - key_index - pic_num_in_gop);
                 }
             }
             avio_w8(pb, temporal_offset);
 
             if ((mxf->index_entries[i].flags & 0x30) == 0x30) { // back and forward prediction
-                int offset = mxf->last_key_index - i;
-                err = mxf_check_frame_offset(s, offset);
-                if (err < 0)
-                    return err;
+                int offset = mxf_clip_frame_offset(s, &mxf->index_entries[i],
+                                                   mxf->last_key_index - i);
                 sc->b_picture_count = FFMAX(sc->b_picture_count, i - prev_non_b_picture);
                 avio_w8(pb, offset);
             } else {
-                int offset = key_index - i;
-                err = mxf_check_frame_offset(s, offset);
-                if (err < 0)
-                    return err;
+                int offset = mxf_clip_frame_offset(s, &mxf->index_entries[i],
+                                                   key_index - i);
                 avio_w8(pb, offset); // key frame offset
                 if ((mxf->index_entries[i].flags & 0x20) == 0x20) // only forward
                     mxf->last_key_index = key_index;
@@ -2329,8 +2332,6 @@ static int mxf_write_index_table_segment(AVFormatContext *s)
         mxf->last_indexed_edit_unit += mxf->edit_units_count;
         mxf->edit_units_count = 0;
     }
-
-    return 0;
 }
 
 static int mxf_write_partition(AVFormatContext *s, int bodysid,
@@ -2717,6 +2718,8 @@ static const struct {
     {{ 0x06,0x0E,0x2B,0x34,0x04,0x01,0x01,0x0a,0x04,0x01,0x02,0x02,0x01,0x32,0x31,0x04 }, 568832, 122, 0,  1 }, // AVC High 422 Intra RP2027 Class 100 1080/25p
     {{ 0x06,0x0E,0x2B,0x34,0x04,0x01,0x01,0x0a,0x04,0x01,0x02,0x02,0x01,0x32,0x31,0x08 }, 236544, 122, 0,  1 }, // AVC High 422 Intra RP2027 Class 100 720/59.94p
     {{ 0x06,0x0E,0x2B,0x34,0x04,0x01,0x01,0x0a,0x04,0x01,0x02,0x02,0x01,0x32,0x31,0x09 }, 284672, 122, 0,  1 }, // AVC High 422 Intra RP2027 Class 100 720/50p
+    {{ 0x06,0x0E,0x2B,0x34,0x04,0x01,0x01,0x0d,0x04,0x01,0x02,0x02,0x01,0x32,0x32,0x01 }, 952832, 122, 1,  1 }, // AVC High 422 Intra RP2027 Class 200 1080/59.94i
+    {{ 0x06,0x0E,0x2B,0x34,0x04,0x01,0x01,0x0d,0x04,0x01,0x02,0x02,0x01,0x32,0x32,0x03 }, 952832, 122, 0,  1 }, // AVC High 422 Intra RP2027 Class 200 1080/29.97p
     {{ 0x06,0x0E,0x2B,0x34,0x04,0x01,0x01,0x0d,0x04,0x01,0x02,0x02,0x01,0x32,0x40,0x01 },      0, 244, 0,  1 }, // AVC High 444 Intra
     {{ 0x06,0x0E,0x2B,0x34,0x04,0x01,0x01,0x0d,0x04,0x01,0x02,0x02,0x01,0x32,0x50,0x01 },      0,  44, 0, -1 }, // AVC CAVLC 444
 };
@@ -2748,6 +2751,41 @@ static enum AVFieldOrder mxf_h264_field_order(const AVPacket *pkt)
     return order;
 }
 
+// The frame size alone also matches other streams, so check the Class 200
+// parameters and stream structure of RP 2027.
+static int mxf_is_h264_class_200(const MXFContext *mxf, const AVCodecParameters *par,
+                                 const H264SPS *sps, int64_t slice_offset)
+{
+    return par->width == 1920 && par->height == 1080 &&
+           sps->chroma_format_idc == 2 && sps->bit_depth_luma == 10 &&
+           // access unit delimiter, SPS and PPS, then the space for SEI messages
+           slice_offset == 512 + 18 * 512 &&
+           (!av_cmp_q(mxf->time_base, (AVRational){ 1001, 30000 }) ||
+            (sps->frame_mbs_only_flag &&
+             (!av_cmp_q(mxf->time_base, (AVRational){ 1001, 24000 }) ||
+              !av_cmp_q(mxf->time_base, (AVRational){ 1001, 60000 }))));
+}
+
+// RP 2027 allows SPS and PPS in the first frame only, the later frames are then
+// 512 bytes smaller. Repeat them to keep a constant frame size.
+static int mxf_repeat_avc_intra_header(MXFStreamContext *sc, AVPacket *pkt)
+{
+    const int size = sizeof(sc->avc_intra_header);
+    int ret;
+
+    if (pkt->size != sc->frame_size - size || AV_RB32(sc->avc_intra_header) != 1 ||
+        AV_RB32(pkt->data) != 1 || (pkt->data[4] & 0x1f) != H264_NAL_AUD)
+        return 0;
+
+    ret = av_grow_packet(pkt, size);
+    if (ret < 0)
+        return ret;
+    memmove(pkt->data + size, pkt->data, pkt->size - size);
+    memcpy(pkt->data, sc->avc_intra_header, size);
+    memset(pkt->data + size, 0, 6); // the header has the access unit delimiter
+    return 0;
+}
+
 static int mxf_parse_h264_frame(AVFormatContext *s, AVStream *st,
                                 AVPacket *pkt, MXFIndexEntry *e)
 {
@@ -2761,7 +2799,8 @@ static int mxf_parse_h264_frame(AVFormatContext *s, AVStream *st,
     const UID *codec_ul = NULL;
     uint32_t state = -1;
     int extra_size = 512; // support AVC Intra files without SPS/PPS header
-    int i, frame_size, slice_type, has_sps = 0, intra_only = 0, avc_intra = 0, ret;
+    int64_t slice_offset = -1;
+    int i, frame_size, slice_type, has_sps = 0, has_pps = 0, intra_only = 0, avc_intra = 0, ret;
 
     for (;;) {
         buf = avpriv_find_start_code(buf, buf_end, &state);
@@ -2805,10 +2844,12 @@ static int mxf_parse_h264_frame(AVFormatContext *s, AVStream *st,
             if (e->flags & 0x40) { // sequence header present
                 e->flags |= 0x80; // random access
                 extra_size = 0;
+                has_pps = buf - pkt->data < sizeof(sc->avc_intra_header);
             }
             break;
         case H264_NAL_IDR_SLICE:
             e->flags |= 0x04; // IDR Picture
+            slice_offset = buf - pkt->data - 5; // 4-byte start code and NAL header
             buf = buf_end;
             break;
         case H264_NAL_SLICE:
@@ -2840,13 +2881,18 @@ static int mxf_parse_h264_frame(AVFormatContext *s, AVStream *st,
     frame_size = pkt->size + extra_size;
 
     for (i = 0; i < FF_ARRAY_ELEMS(mxf_h264_codec_uls); i++) {
-        if (frame_size == mxf_h264_codec_uls[i].frame_size && sc->interlaced == mxf_h264_codec_uls[i].interlaced) {
+        if (frame_size == mxf_h264_codec_uls[i].frame_size && sc->interlaced == mxf_h264_codec_uls[i].interlaced &&
+            (!has_sps || (sps->profile_idc == mxf_h264_codec_uls[i].profile && intra_only)) &&
+            (frame_size != 952832 ||
+             (has_sps && mxf_is_h264_class_200(mxf, st->codecpar, sps, slice_offset)))) {
             codec_ul = &mxf_h264_codec_uls[i].uid;
             sc->aspect_ratio = (AVRational){ 16, 9 }; // 16:9 is mandatory for broadcast HD
             st->codecpar->profile = mxf_h264_codec_uls[i].profile;
             avc_intra = 1;
             mxf->cbr_index = 1;
             sc->frame_size = pkt->size;
+            if (has_pps)
+                memcpy(sc->avc_intra_header, pkt->data, sizeof(sc->avc_intra_header));
             if (sc->interlaced)
                 sc->field_dominance = 1; // top field first is mandatory for AVC Intra
             break;
@@ -2953,12 +2999,8 @@ static int mxf_parse_ffv1_frame(AVFormatContext *s, AVStream *st, AVPacket *pkt)
 
     if (st->codecpar->field_order > AV_FIELD_PROGRESSIVE) {
         sc->interlaced = 1;
-        sc->field_dominance = st->codecpar->field_order == (st->codecpar->field_order == AV_FIELD_TT || st->codecpar->field_order == AV_FIELD_TB) ? 1 : 2;
+        sc->field_dominance = st->codecpar->field_order == AV_FIELD_TT || st->codecpar->field_order == AV_FIELD_TB ? 1 : 2;
     }
-    sc->aspect_ratio.num = st->codecpar->width * st->codecpar->sample_aspect_ratio.num;
-    sc->aspect_ratio.den = st->codecpar->height * st->codecpar->sample_aspect_ratio.den;
-    av_reduce(&sc->aspect_ratio.num, &sc->aspect_ratio.den,
-              sc->aspect_ratio.num, sc->aspect_ratio.den, INT_MAX);
 
     if (pix_desc->flags & AV_PIX_FMT_FLAG_RGB)
         sc->picture_descriptor_key = &mxf_rgba_descriptor_key;
@@ -3077,10 +3119,8 @@ static const UID mxf_mpeg2_codec_uls[] = {
     { 0x06,0x0E,0x2B,0x34,0x04,0x01,0x01,0x03,0x04,0x01,0x02,0x02,0x01,0x05,0x03,0x00 }, // MP@H-14 Long GOP
 };
 
-static const UID *mxf_get_mpeg2_codec_ul(AVCodecParameters *par)
+static const UID *mxf_get_mpeg2_codec_ul(AVCodecParameters *par, int long_gop)
 {
-    int long_gop = 1;
-
     if (par->profile == 4) { // Main
         if (par->level == 8) // Main
             return &mxf_mpeg2_codec_uls[0+long_gop];
@@ -3168,6 +3208,8 @@ static int mxf_parse_mpeg2_frame(AVFormatContext *s, AVStream *st,
         } else if (c == 0x100) { // pic
             int pict_type = (pkt->data[i+2]>>3) & 0x07;
             e->temporal_ref = (pkt->data[i+1]<<2) | (pkt->data[i+2]>>6);
+            if (pict_type == 2 || pict_type == 3)
+                sc->long_gop = 1;
             if (pict_type == 2) { // P-frame
                 e->flags |= 0x22;
                 sc->closed_gop = 0; // reset closed GOP, don't matter anymore
@@ -3184,7 +3226,7 @@ static int mxf_parse_mpeg2_frame(AVFormatContext *s, AVStream *st,
         }
     }
     if (!IS_D10(s)) {
-        const UID *codec_ul = mxf_get_mpeg2_codec_ul(st->codecpar);
+        const UID *codec_ul = mxf_get_mpeg2_codec_ul(st->codecpar, 1);
         if (!codec_ul)
             return 0;
         sc->codec_ul = codec_ul;
@@ -3250,12 +3292,16 @@ static enum AVChromaLocation choose_chroma_location(AVFormatContext *s, AVStream
     AVCodecParameters *par = st->codecpar;
     const AVPixFmtDescriptor *pix_desc = av_pix_fmt_desc_get(par->format);
 
+    // left and top left are the same without vertical subsampling
+    if (pix_desc->log2_chroma_h == 0 &&
+        (par->chroma_location == AVCHROMA_LOC_UNSPECIFIED ||
+         par->chroma_location == AVCHROMA_LOC_LEFT))
+        return AVCHROMA_LOC_TOPLEFT;
+
     if (par->chroma_location != AVCHROMA_LOC_UNSPECIFIED)
         return par->chroma_location;
 
-    if (pix_desc->log2_chroma_h == 0) {
-        return AVCHROMA_LOC_TOPLEFT;
-    } else if (pix_desc->log2_chroma_w == 1 && pix_desc->log2_chroma_h == 1) {
+    if (pix_desc->log2_chroma_w == 1 && pix_desc->log2_chroma_h == 1) {
         if (par->field_order == AV_FIELD_UNKNOWN || par->field_order == AV_FIELD_PROGRESSIVE) {
             switch (par->codec_id) {
             case AV_CODEC_ID_MJPEG:
@@ -3740,6 +3786,7 @@ static int mxf_write_packet(AVFormatContext *s, AVPacket *pkt)
     AVStream *st = s->streams[pkt->stream_index];
     MXFStreamContext *sc = st->priv_data;
     MXFIndexEntry ie = {0};
+    int length_size = klv_ber_length_size(pkt->size);
     int err, pad = 0;
 
     if (!mxf->header_written && pkt->stream_index != 0 &&
@@ -3779,6 +3826,8 @@ static int mxf_write_packet(AVFormatContext *s, AVPacket *pkt)
             return -1;
         }
     } else if (st->codecpar->codec_id == AV_CODEC_ID_H264) {
+        if ((err = mxf_repeat_avc_intra_header(sc, pkt)) < 0)
+            return err;
         if (!mxf_parse_h264_frame(s, st, pkt, &ie)) {
             av_log(s, AV_LOG_ERROR, "could not get h264 profile\n");
             return -1;
@@ -3796,9 +3845,12 @@ static int mxf_write_packet(AVFormatContext *s, AVPacket *pkt)
     // codecs without sequence headers: every key frame is a random access point
     if (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
         st->codecpar->codec_id != AV_CODEC_ID_MPEG2VIDEO &&
-        st->codecpar->codec_id != AV_CODEC_ID_H264 &&
-        pkt->flags & AV_PKT_FLAG_KEY)
-        ie.flags |= 0x80;
+        st->codecpar->codec_id != AV_CODEC_ID_H264) {
+        if (pkt->flags & AV_PKT_FLAG_KEY)
+            ie.flags |= 0x80;
+        else if (st->codecpar->codec_id == AV_CODEC_ID_FFV1)
+            ie.flags |= 0x20; // needs the coder states of the previous frame
+    }
 
     if (mxf->cbr_index) {
         if (pkt->size != sc->frame_size && st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
@@ -3818,9 +3870,7 @@ static int mxf_write_packet(AVFormatContext *s, AVPacket *pkt)
             if ((err = mxf_write_partition(s, 1, 2, header_open_partition_key, 1)) < 0)
                 return err;
             mxf_write_klv_fill(s);
-            err = mxf_write_index_table_segment(s);
-            if (err < 0)
-                return err;
+            mxf_write_index_table_segment(s);
         } else {
             if ((err = mxf_write_partition(s, 0, 0, header_open_partition_key, 1)) < 0)
                 return err;
@@ -3836,9 +3886,7 @@ static int mxf_write_packet(AVFormatContext *s, AVPacket *pkt)
             if ((err = mxf_write_partition(s, 1, 2, body_partition_key, 0)) < 0)
                 return err;
             mxf_write_klv_fill(s);
-            err = mxf_write_index_table_segment(s);
-            if (err < 0)
-                return err;
+            mxf_write_index_table_segment(s);
         }
 
         mxf_write_klv_fill(s);
@@ -3864,7 +3912,7 @@ static int mxf_write_packet(AVFormatContext *s, AVPacket *pkt)
     // and pad to a constant element size
     if (sc->index != INDEX_D10_AUDIO) {
         unsigned element_size = sc->element_size ? sc->element_size : mxf_element_size(pkt->size);
-        unsigned max_size = element_size - 2 * (16 + 4);
+        unsigned max_size = element_size - (16 + length_size) - (16 + 4);
 
         if (sc->element_size && sc->frame_size)
             max_size = FFMIN(max_size, sc->frame_size);
@@ -3873,7 +3921,7 @@ static int mxf_write_packet(AVFormatContext *s, AVPacket *pkt)
                    st->index, pkt->size, max_size);
             return AVERROR(EINVAL);
         }
-        pad = element_size - 16 - 4 - pkt->size;
+        pad = element_size - 16 - length_size - pkt->size;
     }
 
     mxf_write_klv_fill(s);
@@ -3881,10 +3929,13 @@ static int mxf_write_packet(AVFormatContext *s, AVPacket *pkt)
     if (IS_D10(s) && st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
         mxf_write_d10_audio_packet(s, st, pkt);
     } else {
-        klv_encode_ber4_length(pb, pkt->size); // write length
+        if (length_size == 8)
+            klv_encode_ber8_length(pb, pkt->size);
+        else
+            klv_encode_ber4_length(pb, pkt->size);
         avio_write(pb, pkt->data, pkt->size);
         mxf_write_fill(pb, pad);
-        mxf->body_offset += 16 + 4 + (unsigned)pkt->size + pad;
+        mxf->body_offset += 16 + length_size + (unsigned)pkt->size + pad;
     }
 
     return 0;
@@ -3945,15 +3996,22 @@ static int mxf_write_footer(AVFormatContext *s)
         if ((err = mxf_write_partition(s, 0, 2, footer_partition_key, 0)) < 0)
             return err;
         mxf_write_klv_fill(s);
-        err = mxf_write_index_table_segment(s);
-        if (err < 0)
-            return err;
+        mxf_write_index_table_segment(s);
     }
 
     mxf_write_klv_fill(s);
     mxf_write_random_index_pack(s);
 
     if (s->pb->seekable & AVIO_SEEKABLE_NORMAL) {
+        AVStream *st = s->streams[0];
+        MXFStreamContext *sc = st->priv_data;
+
+        // the opening header cannot tell yet and is always labelled long gop
+        if (st->codecpar->codec_id == AV_CODEC_ID_MPEG2VIDEO && !IS_D10(s) && !sc->long_gop) {
+            sc->codec_ul = mxf_get_mpeg2_codec_ul(st->codecpar, 0);
+            sc->max_gop = 1; // also with a single picture
+        }
+
         if (IS_OPATOM(s)) {
             /* rewrite body partition to update lengths */
             avio_seek(pb, mxf->body_partition_offset[0], SEEK_SET);
@@ -3966,9 +4024,7 @@ static int mxf_write_footer(AVFormatContext *s)
             if ((err = mxf_write_partition(s, 1, 2, header_closed_partition_key, 1)) < 0)
                 return err;
             mxf_write_klv_fill(s);
-            err = mxf_write_index_table_segment(s);
-            if (err < 0)
-                return err;
+            mxf_write_index_table_segment(s);
         } else {
             if ((err = mxf_write_partition(s, 0, 0, header_closed_partition_key, 1)) < 0)
                 return err;

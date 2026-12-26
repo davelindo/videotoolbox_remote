@@ -879,14 +879,6 @@ static int rtsp_read_header(AVFormatContext *s)
         if (ret)
             return ret;
 
-        rt->real_setup_cache = !s->nb_streams ? NULL :
-            av_calloc(s->nb_streams, 2 * sizeof(*rt->real_setup_cache));
-        if (!rt->real_setup_cache && s->nb_streams) {
-            ret = AVERROR(ENOMEM);
-            goto fail;
-        }
-        rt->real_setup = rt->real_setup_cache + s->nb_streams;
-
         if (rt->initial_pause) {
             /* do not start immediately */
         } else {
@@ -945,7 +937,8 @@ redo:
     for (i = 0; i < rt->nb_rtsp_streams; i++) {
         rtsp_st = rt->rtsp_streams[i];
         if (id >= rtsp_st->interleaved_min &&
-            id <= rtsp_st->interleaved_max)
+            id <= rtsp_st->interleaved_max &&
+            (rtsp_st->transport_priv || rt->transport == RTSP_TRANSPORT_RAW))
             goto found;
     }
     goto redo;
@@ -977,6 +970,16 @@ static int rtsp_read_packet(AVFormatContext *s, AVPacket *pkt)
 retry:
     if (rt->server_type == RTSP_SERVER_REAL) {
         int i;
+
+        if (!rt->real_setup_cache ||
+            s->nb_streams > rt->real_setup - rt->real_setup_cache) {
+            av_free(rt->real_setup_cache);
+            rt->real_setup_cache = av_calloc(s->nb_streams,
+                                             2 * sizeof(*rt->real_setup_cache));
+            if (!rt->real_setup_cache)
+                return AVERROR(ENOMEM);
+            rt->real_setup = rt->real_setup_cache + s->nb_streams;
+        }
 
         for (i = 0; i < s->nb_streams; i++)
             rt->real_setup[i] = s->streams[i]->discard;

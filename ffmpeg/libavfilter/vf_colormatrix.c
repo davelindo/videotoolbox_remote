@@ -249,13 +249,15 @@ static int process_slice_yuv444p(AVFilterContext *ctx, void *arg, int jobnr, int
     const int slice_end   = ff_slice_pos(height, jobnr + 1, nb_jobs);
     const int src_pitchY  = src->linesize[0];
     const int src_pitchUV = src->linesize[1];
+    const int src_pitchV  = src->linesize[2];
     const unsigned char *srcpU = src->data[1] + slice_start * src_pitchUV;
-    const unsigned char *srcpV = src->data[2] + slice_start * src_pitchUV;
+    const unsigned char *srcpV = src->data[2] + slice_start * src_pitchV;
     const unsigned char *srcpY = src->data[0] + slice_start * src_pitchY;
     const int dst_pitchY  = dst->linesize[0];
     const int dst_pitchUV = dst->linesize[1];
+    const int dst_pitchV  = dst->linesize[2];
     unsigned char *dstpU = dst->data[1] + slice_start * dst_pitchUV;
-    unsigned char *dstpV = dst->data[2] + slice_start * dst_pitchUV;
+    unsigned char *dstpV = dst->data[2] + slice_start * dst_pitchV;
     unsigned char *dstpY = dst->data[0] + slice_start * dst_pitchY;
     const int c2 = td->c2;
     const int c3 = td->c3;
@@ -277,9 +279,9 @@ static int process_slice_yuv444p(AVFilterContext *ctx, void *arg, int jobnr, int
         srcpY += src_pitchY;
         dstpY += dst_pitchY;
         srcpU += src_pitchUV;
-        srcpV += src_pitchUV;
+        srcpV += src_pitchV;
         dstpU += dst_pitchUV;
-        dstpV += dst_pitchUV;
+        dstpV += dst_pitchV;
     }
 
     return 0;
@@ -296,13 +298,15 @@ static int process_slice_yuv422p(AVFilterContext *ctx, void *arg, int jobnr, int
     const int slice_end   = ff_slice_pos(height, jobnr + 1, nb_jobs);
     const int src_pitchY  = src->linesize[0];
     const int src_pitchUV = src->linesize[1];
+    const int src_pitchV  = src->linesize[2];
     const unsigned char *srcpU = src->data[1] + slice_start * src_pitchUV;
-    const unsigned char *srcpV = src->data[2] + slice_start * src_pitchUV;
+    const unsigned char *srcpV = src->data[2] + slice_start * src_pitchV;
     const unsigned char *srcpY = src->data[0] + slice_start * src_pitchY;
     const int dst_pitchY  = dst->linesize[0];
     const int dst_pitchUV = dst->linesize[1];
+    const int dst_pitchV  = dst->linesize[2];
     unsigned char *dstpU = dst->data[1] + slice_start * dst_pitchUV;
-    unsigned char *dstpV = dst->data[2] + slice_start * dst_pitchUV;
+    unsigned char *dstpV = dst->data[2] + slice_start * dst_pitchV;
     unsigned char *dstpY = dst->data[0] + slice_start * dst_pitchY;
     const int c2 = td->c2;
     const int c3 = td->c3;
@@ -325,9 +329,9 @@ static int process_slice_yuv422p(AVFilterContext *ctx, void *arg, int jobnr, int
         srcpY += src_pitchY;
         dstpY += dst_pitchY;
         srcpU += src_pitchUV;
-        srcpV += src_pitchUV;
+        srcpV += src_pitchV;
         dstpU += dst_pitchUV;
-        dstpV += dst_pitchUV;
+        dstpV += dst_pitchV;
     }
 
     return 0;
@@ -344,16 +348,16 @@ static int process_slice_yuv420p(AVFilterContext *ctx, void *arg, int jobnr, int
     const int slice_end   = ff_slice_pos_grouped(height, jobnr + 1, nb_jobs, 1);
     const int src_pitchY  = src->linesize[0];
     const int src_pitchUV = src->linesize[1];
+    const int src_pitchV  = src->linesize[2];
     const int dst_pitchY  = dst->linesize[0];
     const int dst_pitchUV = dst->linesize[1];
+    const int dst_pitchV  = dst->linesize[2];
     const unsigned char *srcpY = src->data[0] + src_pitchY * slice_start;
     const unsigned char *srcpU = src->data[1] + src_pitchUV * (slice_start >> 1);
-    const unsigned char *srcpV = src->data[2] + src_pitchUV * (slice_start >> 1);
-    const unsigned char *srcpN = src->data[0] + src_pitchY * (slice_start + 1);
+    const unsigned char *srcpV = src->data[2] + src_pitchV * (slice_start >> 1);
     unsigned char *dstpU = dst->data[1] + dst_pitchUV * (slice_start >> 1);
-    unsigned char *dstpV = dst->data[2] + dst_pitchUV * (slice_start >> 1);
+    unsigned char *dstpV = dst->data[2] + dst_pitchV * (slice_start >> 1);
     unsigned char *dstpY = dst->data[0] + dst_pitchY * slice_start;
-    unsigned char *dstpN = dst->data[0] + dst_pitchY * (slice_start + 1);
     const int c2 = td->c2;
     const int c3 = td->c3;
     const int c4 = td->c4;
@@ -363,6 +367,10 @@ static int process_slice_yuv420p(AVFilterContext *ctx, void *arg, int jobnr, int
     int x, y;
 
     for (y = slice_start; y < slice_end; y += 2) {
+        const int has_next_row = y + 1 < src->height;
+        const unsigned char *srcpN = srcpY + has_next_row * src_pitchY;
+        unsigned char *dstpN = dstpY + has_next_row * dst_pitchY;
+
         for (x = 0; x < width; x += 2) {
             const int u = srcpU[x >> 1] - 128;
             const int v = srcpV[x >> 1] - 128;
@@ -374,14 +382,12 @@ static int process_slice_yuv420p(AVFilterContext *ctx, void *arg, int jobnr, int
             dstpU[x >> 1] = CB((c4 * u + c5 * v + 8421376) >> 16);
             dstpV[x >> 1] = CB((c6 * u + c7 * v + 8421376) >> 16);
         }
-        srcpY += src_pitchY << 1;
-        dstpY += dst_pitchY << 1;
-        srcpN += src_pitchY << 1;
-        dstpN += dst_pitchY << 1;
+        srcpY += src_pitchY * 2;
+        dstpY += dst_pitchY * 2;
         srcpU += src_pitchUV;
-        srcpV += src_pitchUV;
+        srcpV += src_pitchV;
         dstpU += dst_pitchUV;
-        dstpV += dst_pitchUV;
+        dstpV += dst_pitchV;
     }
 
     return 0;
@@ -463,7 +469,7 @@ static int filter_frame(AVFilterLink *link, AVFrame *in)
                           FFMIN(in->height, ff_filter_get_nb_threads(ctx)));
     else if (in->format == AV_PIX_FMT_YUV420P)
         ff_filter_execute(ctx, process_slice_yuv420p, &td, NULL,
-                          FFMIN(in->height / 2, ff_filter_get_nb_threads(ctx)));
+                          FFMIN((in->height + 1) / 2, ff_filter_get_nb_threads(ctx)));
     else
         ff_filter_execute(ctx, process_slice_uyvy422, &td, NULL,
                           FFMIN(in->height, ff_filter_get_nb_threads(ctx)));
