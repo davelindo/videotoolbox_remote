@@ -55,6 +55,7 @@
 #include "libavcodec/bytestream.h"
 #include "libavcodec/defs.h"
 #include "libavcodec/internal.h"
+#include "libavcodec/smpte_436m.h"
 #include "libavutil/channel_layout.h"
 #include "libavutil/intreadwrite.h"
 #include "libavutil/parseutils.h"
@@ -576,77 +577,54 @@ static int find_body_sid_by_absolute_offset(MXFContext *mxf, int64_t offset)
 
 static int mxf_get_eia608_packet(AVFormatContext *s, AVStream *st, AVPacket *pkt, int64_t length)
 {
-    int count = avio_rb16(s->pb);
-    int cdp_identifier, cdp_length, cdp_footer_id, ccdata_id, cc_count;
-    int line_num, sample_coding, sample_count;
-    int did, sdid, data_length;
-    int ret;
+    AVSmpte436mAncIterator iter;
+    AVSmpte436mCodedAnc coded_anc;
+    AVSmpte291mAnc8bit anc;
+    int ret, cc_count, cdp_length, min_length;
 
-    if (count > 1)
-        av_log(s, AV_LOG_WARNING, "unsupported multiple ANC packets (%d) per KLV packet\n", count);
-
-    for (int i = 0; i < count; i++) {
-        if (length < 6) {
-            av_log(s, AV_LOG_ERROR, "error reading s436m packet %"PRId64"\n", length);
-            return AVERROR_INVALIDDATA;
-        }
-        line_num = avio_rb16(s->pb);
-        avio_r8(s->pb); // wrapping type
-        sample_coding = avio_r8(s->pb);
-        sample_count = avio_rb16(s->pb);
-        length -= 6 + 8 + sample_count;
-        if (line_num != 9 && line_num != 11)
+    if (length > 0xFFFFFF) { // ST 436 only has 4-byte BER lengths
+        av_log(s, AV_LOG_ERROR, "ANC element too large for caption extraction\n");
+        return AVERROR_INVALIDDATA;
+    }
+    ret = av_get_packet(s->pb, pkt, length);
+    if (ret < 0)
+        return ret;
+    ret = av_smpte_436m_anc_iter_init(&iter, pkt->data, pkt->size);
+    if (ret < 0)
+        return ret;
+    while ((ret = av_smpte_436m_anc_iter_next(&iter, &coded_anc)) >= 0) {
+        if (av_smpte_291m_anc_8bit_decode(&anc, coded_anc.payload_sample_coding,
+                                          coded_anc.payload_sample_count,
+                                          coded_anc.payload, s) < 0)
             continue;
-        if (sample_coding == 7 || sample_coding == 8 || sample_coding == 9) {
-            av_log(s, AV_LOG_WARNING, "unsupported s436m 10 bit sample coding\n");
+        cc_count = av_smpte_291m_anc_8bit_extract_cta_708(&anc, pkt->data, s);
+        if (cc_count == AVERROR(EAGAIN))
             continue;
-        }
-        if (length < 0)
-            return AVERROR_INVALIDDATA;
-
-        avio_rb32(s->pb); // array count
-        avio_rb32(s->pb); // array elem size
-        did = avio_r8(s->pb);
-        sdid = avio_r8(s->pb);
-        data_length = avio_r8(s->pb);
-        if (did != 0x61 || sdid != 1) {
-            av_log(s, AV_LOG_WARNING, "unsupported did or sdid: %x %x\n", did, sdid);
-            continue;
-        }
-        cdp_identifier = avio_rb16(s->pb); // cdp id
-        if (cdp_identifier != 0x9669) {
-            av_log(s, AV_LOG_ERROR, "wrong cdp identifier %x\n", cdp_identifier);
-            return AVERROR_INVALIDDATA;
-        }
-        cdp_length = avio_r8(s->pb);
-        avio_r8(s->pb); // cdp_frame_rate
-        avio_r8(s->pb); // cdp_flags
-        avio_rb16(s->pb); // cdp_hdr_sequence_cntr
-        ccdata_id = avio_r8(s->pb); // ccdata_id
-        if (ccdata_id != 0x72) {
-            av_log(s, AV_LOG_ERROR, "wrong cdp data section %x\n", ccdata_id);
-            return AVERROR_INVALIDDATA;
-        }
-        cc_count = avio_r8(s->pb) & 0x1f;
-        ret = av_get_packet(s->pb, pkt, cc_count * 3);
-        if (ret < 0)
-            return ret;
-        if (cdp_length - 9 - 4 <  cc_count * 3) {
+        if (cc_count < 0)
+            return cc_count;
+        cdp_length = anc.payload[2];
+        // 7 byte header, 2 byte cc_data section header and 4 byte footer
+        min_length = 7 + 2 + cc_count * 3 + 4;
+        if (anc.payload[7] == 0x71) // time code section
+            min_length += 5;
+        if (cdp_length > anc.data_count || cdp_length < min_length) {
             av_log(s, AV_LOG_ERROR, "wrong cdp size %d cc count %d\n", cdp_length, cc_count);
             return AVERROR_INVALIDDATA;
         }
-        avio_skip(s->pb, data_length - 9 - 4 - cc_count * 3);
-        cdp_footer_id = avio_r8(s->pb);
-        if (cdp_footer_id != 0x74) {
-            av_log(s, AV_LOG_ERROR, "wrong cdp footer section %x\n", cdp_footer_id);
+        if (anc.payload[cdp_length - 4] != 0x74) {
+            av_log(s, AV_LOG_ERROR, "wrong cdp footer section %x\n", anc.payload[cdp_length - 4]);
             return AVERROR_INVALIDDATA;
         }
-        avio_rb16(s->pb); // cdp_ftr_sequence_cntr
-        avio_r8(s->pb); // packet_checksum
-        break;
+        av_shrink_packet(pkt, cc_count * 3);
+        // do not keep the memory of the whole element
+        ret = av_buffer_realloc(&pkt->buf, pkt->size + AV_INPUT_BUFFER_PADDING_SIZE);
+        if (ret < 0)
+            return ret;
+        pkt->data = pkt->buf->data;
+        return 0;
     }
 
-    return 0;
+    return ret == AVERROR_EOF ? FFERROR_REDO : ret;
 }
 
 /* XXX: use AVBitStreamFilter */
@@ -1274,7 +1252,7 @@ static int mxf_read_essence_container_data(void *arg, AVIOContext *pb, int tag, 
     return 0;
 }
 
-static int mxf_read_index_entry_array(AVIOContext *pb, MXFIndexTableSegment *segment)
+static int mxf_read_index_entry_array(AVIOContext *pb, MXFIndexTableSegment *segment, int size)
 {
     int i, length;
     uint32_t nb_index_entries;
@@ -1289,6 +1267,9 @@ static int mxf_read_index_entry_array(AVIOContext *pb, MXFIndexTableSegment *seg
 
     length = avio_rb32(pb);
     if(segment->nb_index_entries && length < 11)
+        return AVERROR_INVALIDDATA;
+    /* 2-byte local lengths can be too small for the array (Avid) */
+    if (segment->meta.key[5] == 0x13 && 8 + (int64_t)segment->nb_index_entries * length > size)
         return AVERROR_INVALIDDATA;
 
     if (!FF_ALLOC_TYPED_ARRAY(segment->temporal_offset_entries, segment->nb_index_entries) ||
@@ -1329,7 +1310,7 @@ static int mxf_read_index_table_segment(void *arg, AVIOContext *pb, int tag, int
         break;
     case 0x3F0A:
         av_log(NULL, AV_LOG_TRACE, "IndexEntryArray found\n");
-        return mxf_read_index_entry_array(pb, segment);
+        return mxf_read_index_entry_array(pb, segment, size);
     case 0x3F0B:
         segment->index_edit_rate.num = avio_rb32(pb);
         segment->index_edit_rate.den = avio_rb32(pb);
@@ -1785,8 +1766,8 @@ static const MXFChannelOrderingUL mxf_channel_ordering[] = {
     { { 0x06,0x0e,0x2b,0x34,0x04,0x01,0x01,0x0d,0x03,0x02,0x01,0x0b,0x00,0x00,0x00,0x00 }, AV_CHAN_FRONT_LEFT_OF_CENTER,  AV_AUDIO_SERVICE_TYPE_MAIN }, // Left Center
     { { 0x06,0x0e,0x2b,0x34,0x04,0x01,0x01,0x0d,0x03,0x02,0x01,0x0c,0x00,0x00,0x00,0x00 }, AV_CHAN_FRONT_RIGHT_OF_CENTER, AV_AUDIO_SERVICE_TYPE_MAIN }, // Right Center
     { { 0x06,0x0e,0x2b,0x34,0x04,0x01,0x01,0x0d,0x03,0x02,0x01,0x0d,0x00,0x00,0x00,0x00 }, AV_CHAN_BACK_CENTER,           AV_AUDIO_SERVICE_TYPE_MAIN }, // Center Surround
-    { { 0x06,0x0e,0x2b,0x34,0x04,0x01,0x01,0x0d,0x03,0x02,0x01,0x0e,0x00,0x00,0x00,0x00 }, AV_CHAN_FRONT_CENTER,          AV_AUDIO_SERVICE_TYPE_VISUALLY_IMPAIRED }, // Hearing impaired audio channel
-    { { 0x06,0x0e,0x2b,0x34,0x04,0x01,0x01,0x0d,0x03,0x02,0x01,0x0f,0x00,0x00,0x00,0x00 }, AV_CHAN_FRONT_CENTER,          AV_AUDIO_SERVICE_TYPE_HEARING_IMPAIRED }, // Visually impaired narrative audio channel
+    { { 0x06,0x0e,0x2b,0x34,0x04,0x01,0x01,0x0d,0x03,0x02,0x01,0x0e,0x00,0x00,0x00,0x00 }, AV_CHAN_FRONT_CENTER,          AV_AUDIO_SERVICE_TYPE_HEARING_IMPAIRED }, // Hearing impaired audio channel
+    { { 0x06,0x0e,0x2b,0x34,0x04,0x01,0x01,0x0d,0x03,0x02,0x01,0x0f,0x00,0x00,0x00,0x00 }, AV_CHAN_FRONT_CENTER,          AV_AUDIO_SERVICE_TYPE_VISUALLY_IMPAIRED }, // Visually impaired narrative audio channel
     { { 0x06,0x0e,0x2b,0x34,0x04,0x01,0x01,0x0d,0x03,0x02,0x01,0x20,0x03,0x00,0x00,0x00 }, AV_CHAN_STEREO_LEFT,           AV_AUDIO_SERVICE_TYPE_MAIN }, // Left Total
     { { 0x06,0x0e,0x2b,0x34,0x04,0x01,0x01,0x0d,0x03,0x02,0x01,0x20,0x04,0x00,0x00,0x00 }, AV_CHAN_STEREO_RIGHT,          AV_AUDIO_SERVICE_TYPE_MAIN }, // Right Total
     { { 0x06,0x0e,0x2b,0x34,0x04,0x01,0x01,0x0d,0x03,0x02,0x01,0x30,0x01,0x01,0x00,0x00 }, AV_CHAN_TOP_FRONT_LEFT,        AV_AUDIO_SERVICE_TYPE_MAIN }, // Left Height
@@ -2757,8 +2738,9 @@ static int parse_mca_labels(MXFContext *mxf, MXFTrack *source_track, MXFDescript
                 if (target_channel == 0 && descriptor->channels == 1)
                     target_channel = 1;
                 if (target_channel <= 0 || target_channel > descriptor->channels) {
-                    av_log(mxf->fc, AV_LOG_ERROR, "AudioChannelLabelSubDescriptor has invalid MCA channel ID %d\n", target_channel);
-                    return AVERROR_INVALIDDATA;
+                    av_log(mxf->fc, AV_LOG_WARNING, "AudioChannelLabelSubDescriptor has %s MCA channel ID, channel not mapped\n",
+                           target_channel ? "an invalid" : "no");
+                    break; // the language does not depend on the channel ID
                 }
                 ch_layout->u.map[target_channel - 1].id = channel_ordering->channel;
                 if (service_type == AV_AUDIO_SERVICE_TYPE_NB)
@@ -3533,6 +3515,7 @@ static const MXFMetadataReadTableEntry mxf_metadata_read_table[] = {
     { { 0x06,0x0e,0x2b,0x34,0x02,0x53,0x01,0x01,0x0d,0x01,0x01,0x01,0x01,0x01,0x0c,0x00 }, mxf_read_pulldown_component, sizeof(MXFPulldownComponent), PulldownComponent },
     { { 0x06,0x0e,0x2b,0x34,0x02,0x53,0x01,0x01,0x0d,0x01,0x04,0x01,0x02,0x02,0x00,0x00 }, mxf_read_cryptographic_context, sizeof(MXFCryptoContext), CryptoContext },
     { { 0x06,0x0e,0x2b,0x34,0x02,0x53,0x01,0x01,0x0d,0x01,0x02,0x01,0x01,0x10,0x01,0x00 }, mxf_read_index_table_segment, sizeof(MXFIndexTableSegment), IndexTableSegment },
+    { { 0x06,0x0e,0x2b,0x34,0x02,0x13,0x01,0x01,0x0d,0x01,0x02,0x01,0x01,0x10,0x01,0x00 }, mxf_read_index_table_segment, sizeof(MXFIndexTableSegment), IndexTableSegment }, /* BER local lengths */
     { { 0x06,0x0e,0x2b,0x34,0x02,0x53,0x01,0x01,0x0d,0x01,0x01,0x01,0x01,0x01,0x23,0x00 }, mxf_read_essence_container_data, sizeof(MXFEssenceContainerData), EssenceContainerData },
     { { 0x06,0x0E,0x2B,0x34,0x01,0x01,0x01,0x02,0x03,0x01,0x02,0x10,0x01,0x00,0x00,0x00 } }, /* KLV fill, skip */
 };
@@ -3558,6 +3541,7 @@ static int mxf_read_local_tags(MXFContext *mxf, KLVPacket *klv, MXFMetadataReadF
     uint64_t klv_end = avio_tell(pb) + klv->length;
     MXFMetadataSet *meta;
     void *ctx;
+    int ber = klv->key[5] == 0x13; /* BER local lengths instead of 2 bytes */
 
     if (ctx_size) {
         meta = av_mallocz(ctx_size);
@@ -3570,13 +3554,14 @@ static int mxf_read_local_tags(MXFContext *mxf, KLVPacket *klv, MXFMetadataReadF
         meta = NULL;
         ctx  = mxf;
     }
-    while (avio_tell(pb) + 4ULL < klv_end && !avio_feof(pb)) {
+    while (avio_tell(pb) + 4ULL - ber < klv_end && !avio_feof(pb)) {
         int ret;
         int tag = avio_rb16(pb);
-        int size = avio_rb16(pb); /* KLV specified by 0x53 */
+        int64_t size = ber ? klv_decode_ber_length(pb, NULL) : avio_rb16(pb);
         int64_t next = avio_tell(pb);
         UID uid = {0};
-        if (next < 0 || next > INT64_MAX - size) {
+        if (size < 0 || size > INT_MAX || next < 0 || next > INT64_MAX - size ||
+            (ber && (!size || next + size > klv_end))) {
             if (meta) {
                 mxf_free_metadataset(&meta, type);
             }
@@ -3584,7 +3569,7 @@ static int mxf_read_local_tags(MXFContext *mxf, KLVPacket *klv, MXFMetadataReadF
         }
         next += size;
 
-        av_log(mxf->fc, AV_LOG_TRACE, "local tag %#04x size %d\n", tag, size);
+        av_log(mxf->fc, AV_LOG_TRACE, "local tag %#04x size %"PRId64"\n", tag, size);
         if (!size) { /* ignore empty tag, needed for some files with empty UMID tag */
             av_log(mxf->fc, AV_LOG_ERROR, "local tag %#04x with 0 size\n", tag);
             continue;
@@ -3610,15 +3595,16 @@ static int mxf_read_local_tags(MXFContext *mxf, KLVPacket *klv, MXFMetadataReadF
         }
 
         /* Accept the 64k local set limit being exceeded (Avid). Don't accept
-         * it extending past the end of the KLV though (zzuf5.mxf). */
-        if (avio_tell(pb) > klv_end) {
+         * it extending past the end of the KLV though (zzuf5.mxf).
+         * BER lengths have no such limit, so they must cover the whole value. */
+        if (avio_tell(pb) > (ber ? next : klv_end)) {
             if (meta) {
                 mxf_free_metadataset(&meta, type);
             }
 
             av_log(mxf->fc, AV_LOG_ERROR,
-                   "local tag %#04x extends past end of local set @ %#"PRIx64"\n",
-                   tag, klv->offset);
+                   "local tag %#04x extends past end of %s @ %#"PRIx64"\n",
+                   tag, ber ? "its length" : "local set", klv->offset);
             return AVERROR_INVALIDDATA;
         } else if (avio_tell(pb) <= next)   /* only seek forward, else this can loop for a long time */
             avio_seek(pb, next, SEEK_SET);
@@ -3649,7 +3635,7 @@ static int mxf_parse_klv(MXFContext *mxf, KLVPacket klv, MXFMetadataReadFunc *re
 {
     AVFormatContext *s = mxf->fc;
     int res;
-    if (klv.key[5] == 0x53) {
+    if (klv.key[5] == 0x53 || klv.key[5] == 0x13) {
         res = mxf_read_local_tags(mxf, &klv, read, ctx_size, type);
     } else {
         uint64_t next = avio_tell(s->pb) + klv.length;
@@ -4357,6 +4343,10 @@ static int mxf_read_packet(AVFormatContext *s, AVPacket *pkt)
             } else if (mxf->eia608_extract &&
                        s->streams[index]->codecpar->codec_id == AV_CODEC_ID_EIA_608) {
                 ret = mxf_get_eia608_packet(s, s->streams[index], pkt, klv.length);
+                if (ret == FFERROR_REDO) { // no captions in this element
+                    track->sample_count++;
+                    return ret;
+                }
                 if (ret < 0) {
                     mxf->current_klv_data = (KLVPacket){{0}};
                     return ret;

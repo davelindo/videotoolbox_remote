@@ -35,6 +35,16 @@ fate-filter-yadif16: CMD = framecrc -ec 0 -flags bitexact -idct simple -i $(TARG
 
 FATE_FILTER_SAMPLES-yes += $(FATE_YADIF-yes)
 
+# 5 lines of 4:1:0 have 2 lines of chroma, the least that yadif can interpolate
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FORMAT CROP SETFIELD YADIF) += fate-filter-yadif-chroma-2-lines
+fate-filter-yadif-chroma-2-lines: CMD = framecrc -lavfi testsrc2=s=64x8:r=5:d=1,format=yuv410p,crop=16:5:4*n:0:exact=1,setfield=bff,yadif
+
+# 4 lines of 4:1:0 have 1 line of chroma, which yadif has to copy. They are
+# cropped out of the middle of a picture so that without this the lines
+# around them exist and the test fails in the same way in every build.
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FORMAT CROP SETFIELD YADIF) += fate-filter-yadif-chroma-1-line
+fate-filter-yadif-chroma-1-line: CMD = framecrc -lavfi testsrc2=s=64x24:r=5:d=1,format=yuv410p,crop=16:4:4*n:8,setfield=bff,yadif
+
 FATE_W3FDIF += fate-filter-w3fdif-simple
 fate-filter-w3fdif-simple: CMD = framecrc -flags bitexact -idct simple -i $(TARGET_SAMPLES)/mpeg2/mpeg2_field_encoding.ts -frames:v 30 -vf w3fdif=0
 
@@ -272,6 +282,14 @@ fate-filter-interlace: CMD = framecrc -c:v pgmyuv -i $(SRC) -vf interlace
 
 FATE_FILTER_VSYNTH_PGMYUV-$(CONFIG_INTERLACE_FILTER) += fate-filter-interlace-complex
 fate-filter-interlace-complex: CMD = framecrc -c:v pgmyuv -i $(SRC) -vf interlace=lowpass=complex
+
+# fields of a single line (and of two lines for the complex filter): the
+# low-pass filter must not read beyond the first and last line of a plane
+FATE_FILTER-$(call FILTERFRAMECRC, INTERLACE TESTSRC2 FORMAT) += fate-filter-interlace-small
+fate-filter-interlace-small: CMD = framecrc -lavfi testsrc2=s=64x2:r=25:d=1,format=yuv420p,interlace -frames:v 2
+
+FATE_FILTER-$(call FILTERFRAMECRC, INTERLACE TESTSRC2 FORMAT) += fate-filter-interlace-complex-small
+fate-filter-interlace-complex-small: CMD = framecrc -lavfi testsrc2=s=64x4:r=25:d=1,format=yuv420p,interlace=lowpass=complex -frames:v 2
 
 FATE_FILTER_VSYNTH_PGMYUV-$(call ALLYES, NEGATE_FILTER PERMS_FILTER) += fate-filter-negate
 fate-filter-negate: CMD = framecrc -c:v pgmyuv -i $(SRC) -vf perms=random,negate
@@ -563,6 +581,11 @@ fate-filter-framesync-rate-nearest: FSYNC_OPTS = ts_sync_mode=nearest
 FATE_FILTER_VSYNTH_PGMYUV-$(CONFIG_PHASE_FILTER) += fate-filter-phase
 fate-filter-phase: CMD = framecrc -c:v pgmyuv -i $(SRC) -vf phase
 
+# reverse makes vflip flip frames it did not allocate itself, so that phase gets negative linesizes
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 REVERSE VFLIP PHASE) += fate-filter-phase-bottom-up fate-filter-phase-bottom-up-2rows
+fate-filter-phase-bottom-up:       CMD = framecrc -lavfi "testsrc2=s=64x24:r=5:d=1,phase=t,reverse,vflip,phase"
+fate-filter-phase-bottom-up-2rows: CMD = framecrc -lavfi "testsrc2=s=64x2:r=3:d=1,reverse,vflip,phase"
+
 FATE_FILTER-$(call FILTERFRAMECRC, COLOR CONCAT FORMAT PHOTOSENSITIVITY) += fate-filter-photosensitivity-blend
 fate-filter-photosensitivity-blend: CMD = framecrc -lavfi "color=black:s=16x16:r=1:d=1[black];color=white:s=16x16:r=1:d=2[white];[black][white]concat=n=2:v=1:a=0,format=rgb24,photosensitivity=frames=2:threshold=95:blend=0.5" -pix_fmt rgb24
 
@@ -692,6 +715,25 @@ fate-filter-telecine: CMD = framecrc -c:v pgmyuv -i $(SRC) -vf telecine
 # tpad needs a valid EOF timestamp from a movie without frames
 FATE_FILTER-$(call FILTERFRAMECRC, MOVIE COLOR TPAD, LAVFI_INDEV WRAPPED_AVFRAME_DECODER) += fate-filter-movie-empty
 fate-filter-movie-empty: CMD = framecrc -lavfi movie=filename=color=d=0:f=lavfi,tpad=stop_duration=0.08:color=gray
+
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FORMAT CROP TINTERLACE VFLIP) += fate-filter-tinterlace-merge-odd fate-filter-tinterlace-mergex2-odd fate-filter-tinterlace-pad-odd
+fate-filter-tinterlace-merge-odd:   CMD = framecrc -lavfi testsrc2=s=64x18:r=4:d=1,format=yuv420p,crop=64:17:0:0:exact=1,tinterlace=merge,vflip
+fate-filter-tinterlace-mergex2-odd: CMD = framecrc -lavfi testsrc2=s=64x18:r=4:d=1,format=yuv420p,crop=64:17:0:0:exact=1,tinterlace=mergex2,vflip
+fate-filter-tinterlace-pad-odd:     CMD = framecrc -lavfi testsrc2=s=64x18:r=4:d=1,format=yuv420p,crop=64:17:0:0:exact=1,tinterlace=pad,vflip
+
+tests/data/fieldhint.txt: TAG = GEN
+tests/data/fieldhint.txt: | tests/data
+	$(M)printf '0,0\n0,0 t\n0,0 b\n' > $@
+
+FIELDHINT = fieldhint=hint=$(subst :,\\\\:,$(TARGET_PATH))/tests/data/fieldhint.txt:mode=pattern
+# null prevents hflip from allocating its output through vflip.
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FORMAT CROP HFLIP NULL VFLIP FIELDHINT) += fate-filter-fieldhint-odd-height
+fate-filter-fieldhint-odd-height: tests/data/fieldhint.txt
+fate-filter-fieldhint-odd-height: CMD = framecrc -lavfi "testsrc2=s=64x64:r=3:d=1,format=yuv420p,crop=64:34:0:14,hflip,null,vflip,$(FIELDHINT),vflip"
+
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FORMAT FIELDHINT) += fate-filter-fieldhint-one-row
+fate-filter-fieldhint-one-row: tests/data/fieldhint.txt
+fate-filter-fieldhint-one-row: CMD = framecrc -lavfi "testsrc2=s=64x1:r=3:d=1,format=gray,$(FIELDHINT)"
 
 FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 TPAD) += fate-filter-tpad-add fate-filter-tpad-clone fate-filter-tpad-add-duration
 fate-filter-tpad-add:   CMD = framecrc -lavfi testsrc2=d=1:r=2,tpad=start=1:stop=3:color=gray
@@ -1604,6 +1646,9 @@ fate-filter-latticepal-batched: CMD = framecrc -c:v pgmyuv -i $(SRC) -vf scale,f
 FATE_FILTER_VSYNTH_VIDEO_FILTER-$(CONFIG_COLORMATRIX_FILTER) += fate-filter-colormatrix1 fate-filter-colormatrix2
 fate-filter-colormatrix1: CMD = video_filter "colormatrix=bt601:smpte240m,colormatrix=smpte240m:fcc,colormatrix=fcc:bt601,colormatrix=bt601:fcc,colormatrix=fcc:smpte240m,colormatrix=smpte240m:bt709"
 fate-filter-colormatrix2: CMD = video_filter "colormatrix=bt709:fcc,colormatrix=fcc:bt709,colormatrix=bt709:bt601,colormatrix=bt601:bt709,colormatrix=bt709:smpte240m,colormatrix=smpte240m:bt601"
+
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FORMAT CROP VFLIP COLORMATRIX) += fate-filter-colormatrix-odd-height
+fate-filter-colormatrix-odd-height: CMD = framecrc -lavfi testsrc2=s=68x36:r=3:d=1,format=yuv420p,crop=67:35:0:0:exact=1,vflip,colormatrix=bt709:bt601,vflip
 
 FATE_FILTER_VSYNTH_VIDEO_FILTER-$(call ALLYES, CROP_FILTER VFLIP_FILTER) += fate-filter-vflip_crop
 fate-filter-vflip_crop: CMD = video_filter "vflip,crop=iw-100:ih-100:100:100"

@@ -66,8 +66,8 @@ static enum PhaseMode fn(analyze_plane)(void *ctx, enum PhaseMode mode, AVFrame 
         bdiff = pdiff = tdiff = 65536.0;
     } else {
         const double factor = 1. / (25. * (1 << (DEPTH - 8)) * (1 << (DEPTH - 8)));
-        const int ns = new->linesize[0] / sizeof(pixel);
-        const int os = old->linesize[0] / sizeof(pixel);
+        const int ns = new->linesize[0] / (int)sizeof(pixel);
+        const int os = old->linesize[0] / (int)sizeof(pixel);
         const pixel *nptr = (pixel *)new->data[0];
         const pixel *optr = (pixel *)old->data[0];
         const int h = new->height;
@@ -76,13 +76,13 @@ static enum PhaseMode fn(analyze_plane)(void *ctx, enum PhaseMode mode, AVFrame 
         double scale;
 
         int top = 0, t;
-        const pixel *rend, *end = nptr + (h - 2) * ns;
+        const pixel *rend;
 
         bdiff = pdiff = tdiff = 0.0;
 
         nptr += ns;
         optr += os;
-        while (nptr < end) {
+        for (int y = 1; y < h - 2; y++) {
             pdif = tdif = bdif = 0;
 
             switch (mode) {

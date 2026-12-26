@@ -1002,16 +1002,18 @@ static int ftp_parse_entry_mlsd(char *mlsd, AVIODirEntry *next)
 {
     char *fact, *value;
     char *saveptr = NULL, *p = mlsd;
+    char *facts_end = *mlsd == ' ' ? mlsd : strstr(mlsd, "; ");
     ff_dlog(NULL, "%s\n", mlsd);
+    if (!facts_end)
+        return 1;
+    next->name = av_strdup(facts_end + 1 + (facts_end != mlsd));
+    if (!next->name)
+        return AVERROR(ENOMEM);
+    *facts_end = 0;
     while(fact = av_strtok(p, ";", &saveptr)) {
         p = NULL;
-        if (fact[0] == ' ') {
-            if (!(next->name = av_strdup(&fact[1])))
-                return AVERROR(ENOMEM);
-            continue;
-        }
         fact = av_strtok(fact, "=", &value);
-        if (!fact)
+        if (!fact || !value)
             continue;
         if (!av_strcasecmp(fact, "type")) {
             if (!av_strcasecmp(value, "cdir") || !av_strcasecmp(value, "pdir"))

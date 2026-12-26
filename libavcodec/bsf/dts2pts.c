@@ -107,7 +107,7 @@ typedef struct DTS2PTSContext {
 // AVTreeNode callbacks
 static int cmp_insert(const void *key, const void *node)
 {
-    int ret = ((const DTS2PTSNode *)key)->poc - ((const DTS2PTSNode *)node)->poc;
+    int ret = FFDIFFSIGN(((const DTS2PTSNode *)key)->poc, ((const DTS2PTSNode *)node)->poc);
     if (!ret)
         ret = ((const DTS2PTSNode *)key)->gop - ((const DTS2PTSNode *)node)->gop;
     return ret;
@@ -429,12 +429,12 @@ static int hevc_init_nb_frame(AVBSFContext *ctx, int poc)
     if (!vps)
         return AVERROR_INVALIDDATA;
 
-    int latency = vps->vps_max_num_reorder_pics[0];
+    int64_t latency = vps->vps_max_num_reorder_pics[0];
     if (vps->vps_max_latency_increase_plus1[0])
         latency += vps->vps_max_latency_increase_plus1[0] - 1;
 
-    s->nb_frame = poc - latency;
-    av_log(ctx, AV_LOG_DEBUG, "Latency %d, poc %d, nb_frame %d\n",
+    s->nb_frame = FFMAX(poc - latency, INT_MIN);
+    av_log(ctx, AV_LOG_DEBUG, "Latency %"PRId64", poc %d, nb_frame %d\n",
            latency, poc, s->nb_frame);
 
     return 0;
@@ -481,10 +481,10 @@ static int hevc_queue_frame(AVBSFContext *ctx, AVPacket *pkt, int poc, bool *que
     }
 
     if (poc < s->nb_frame && hevc->gop == s->gop) {
-        int dec = s->nb_frame - poc;
+        int64_t dec = (int64_t)s->nb_frame - poc;
         DTS2PTSCollect c = { s->gop, NULL, NULL };
 
-        s->nb_frame -= dec;
+        s->nb_frame = poc;
 
         // Crafted streams can exceed any DPB-based estimate of the node count,
         // so chain the matching nodes through their next pointers instead of
@@ -497,6 +497,12 @@ static int hevc_queue_frame(AVBSFContext *ctx, AVPacket *pkt, int poc, bool *que
             DTS2PTSNode *node = c.head, *r;
             c.head = node->next;
             av_tree_insert(&s->root, node, cmp_insert, &tnode);
+            if (node->poc < INT_MIN + dec) {
+                av_refstruct_unref(&node);
+                av_free(tnode);
+                s->nb_nodes--;
+                continue;
+            }
             node->poc -= dec;
             r = av_tree_insert(&s->root, node, cmp_insert, &tnode);
             if (r && r != node) {

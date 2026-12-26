@@ -25,10 +25,19 @@
 #include "libavcodec/codec_par.h"
 #include "libavcodec/defs.h"
 #include "libavformat/avformat.h"
+#include "libavformat/internal.h"
 
 /* Extradata of a 160x120 encoding: libx264 High profile, libx265 Main
  * profile. */
 static const uint8_t h264_annexb[] = {
+    0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x0b, 0xac, 0xd9, 0x42, 0x84,
+    0x7e, 0x5c, 0x04, 0x40, 0x00, 0x00, 0x03, 0x00, 0x40, 0x00, 0x00, 0x0c,
+    0x83, 0xc5, 0x0a, 0x65, 0x80,
+};
+
+/* Access unit delimiter first, as in a packet with in-band parameter sets */
+static const uint8_t h264_annexb_aud[] = {
+    0x00, 0x00, 0x00, 0x01, 0x09, 0xf0,
     0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x0b, 0xac, 0xd9, 0x42, 0x84,
     0x7e, 0x5c, 0x04, 0x40, 0x00, 0x00, 0x03, 0x00, 0x40, 0x00, 0x00, 0x0c,
     0x83, 0xc5, 0x0a, 0x65, 0x80,
@@ -107,11 +116,40 @@ typedef struct TestCase {
     int profile;
     const uint8_t *extradata;
     int extradata_size;
+    const char *format;
 } TestCase;
 
 static const TestCase cases[] = {
+    { "mpeg2-422-ts", AV_CODEC_ID_MPEG2VIDEO, 0,
+      AV_PROFILE_MPEG2_422, NULL, 0, "mpegts" },
+    { "mpeg2-simple-mp4v", AV_CODEC_ID_MPEG2VIDEO, MKTAG('m', 'p', '4', 'v'),
+      AV_PROFILE_MPEG2_SIMPLE, NULL, 0 },
+    { "mpeg2-unknown", AV_CODEC_ID_MPEG2VIDEO, 0,
+      AV_PROFILE_UNKNOWN, NULL, 0, "mpegts" },
+    { "vorbis-mp4-tagged", AV_CODEC_ID_VORBIS, MKTAG('m', 'p', '4', 'a'),
+      AV_PROFILE_UNKNOWN, NULL, 0, "mp4" },
+    { "vp9-mp4-special", AV_CODEC_ID_VP9, MKTAG('v', 'p', '0', '9'),
+      AV_PROFILE_UNKNOWN, NULL, 0, "mp4" },
+    { "opus-untagged", AV_CODEC_ID_OPUS, 0,
+      AV_PROFILE_UNKNOWN, NULL, 0 },
+    { "opus-mp4", AV_CODEC_ID_OPUS, MKTAG('O', 'p', 'u', 's'),
+      AV_PROFILE_UNKNOWN, NULL, 0, "mp4" },
+    { "opus-mpegts-tagged", AV_CODEC_ID_OPUS, MKTAG('O', 'p', 'u', 's'),
+      AV_PROFILE_UNKNOWN, NULL, 0, "mpegts" },
+    { "flac-mp4", AV_CODEC_ID_FLAC, MKTAG('f', 'L', 'a', 'C'),
+      AV_PROFILE_UNKNOWN, NULL, 0, "mp4" },
+    { "alac", AV_CODEC_ID_ALAC, 0,
+      AV_PROFILE_UNKNOWN, NULL, 0 },
+    { "aac-he-implicit", AV_CODEC_ID_AAC, 0,
+      AV_PROFILE_AAC_HE, (const uint8_t[]){ 0x12, 0x10 }, 2 },
+    { "aac-he-v2-implicit", AV_CODEC_ID_AAC, 0,
+      AV_PROFILE_AAC_HE_V2, (const uint8_t[]){ 0x12, 0x08 }, 2 },
+    { "aac-he-v2-explicit", AV_CODEC_ID_AAC, 0,
+      AV_PROFILE_AAC_HE, (const uint8_t[]){ 0xe9, 0x90 }, 2 },
     { "h264-annexb",          AV_CODEC_ID_H264, 0,
       AV_PROFILE_UNKNOWN, h264_annexb, sizeof(h264_annexb) },
+    { "h264-annexb-aud",      AV_CODEC_ID_H264, 0,
+      AV_PROFILE_UNKNOWN, h264_annexb_aud, sizeof(h264_annexb_aud) },
     { "h264-annexb-avc3",     AV_CODEC_ID_H264, MKTAG('a', 'v', 'c', '3'),
       AV_PROFILE_UNKNOWN, h264_annexb, sizeof(h264_annexb) },
     { "h264-avcc",            AV_CODEC_ID_H264, MKTAG('a', 'v', 'c', '1'),
@@ -154,6 +192,8 @@ static const TestCase cases[] = {
 
 static int run_case(const TestCase *test)
 {
+    const AVOutputFormat oformat = { .name = test->format };
+    AVFormatContext s = { .oformat = &oformat };
     AVCodecParameters *par = avcodec_parameters_alloc();
     AVBPrint out;
     int ret;
@@ -175,7 +215,10 @@ static int run_case(const TestCase *test)
     }
 
     av_bprint_init(&out, 0, AV_BPRINT_SIZE_UNLIMITED);
-    ret = av_mime_codec_str(par, (AVRational){ 1, 0 }, &out);
+    if (test->format)
+        ret = ff_make_codec_str(&s, par, &(AVRational){ 1, 0 }, &out);
+    else
+        ret = av_mime_codec_str(par, (AVRational){ 1, 0 }, &out);
     printf("%s: %s\n", test->name, ret < 0 ? "error" : out.str);
     av_bprint_finalize(&out, NULL);
     avcodec_parameters_free(&par);

@@ -638,6 +638,9 @@ static AVStream * parse_media_type(AVFormatContext *s, AVStream *st, int sid,
         ff_get_guid(pb, &actual_formattype);
         if (avio_feof(pb))
             return NULL;
+        if (!ff_guidcmp(actual_subtype, ff_mediasubtype_cpfilters_processed) &&
+            !ff_guidcmp(actual_formattype, ff_format_cpfilters_processed))
+            return NULL;
         avio_seek(pb, -size, SEEK_CUR);
 
         st = parse_media_type(s, st, sid, mediatype, actual_subtype, actual_formattype, size - 32);
@@ -770,6 +773,7 @@ static int parse_chunks(AVFormatContext *s, int mode, int64_t seekts, int *len_p
     while (!avio_feof(pb)) {
         ff_asf_guid g;
         int len, sid, consumed;
+        int64_t chunk_pos = avio_tell(pb);
 
         ff_get_guid(pb, &g);
         len = avio_rl32(pb);
@@ -942,7 +946,7 @@ static int parse_chunks(AVFormatContext *s, int mode, int64_t seekts, int *len_p
         if (avio_feof(pb))
             break;
 
-        avio_skip(pb, WTV_PAD8(len) - consumed);
+        avio_seek(pb, chunk_pos + WTV_PAD8(len), SEEK_SET);
     }
     return AVERROR_EOF;
 }
