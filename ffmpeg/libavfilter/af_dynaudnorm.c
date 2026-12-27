@@ -942,8 +942,11 @@ static int activate(AVFilterContext *ctx)
     ret = av_channel_layout_copy(&s->ch_layout, &inlink->ch_layout);
     if (ret < 0)
         return ret;
-    if (strcmp(s->channels_to_filter, "all"))
-        av_channel_layout_from_string(&s->ch_layout, s->channels_to_filter);
+    if (strcmp(s->channels_to_filter, "all")) {
+        ret = av_channel_layout_from_string(&s->ch_layout, s->channels_to_filter);
+        if (ret < 0)
+            return ret;
+    }
 
     FF_FILTER_FORWARD_STATUS_BACK(outlink, inlink);
 
@@ -1001,6 +1004,15 @@ static int process_command(AVFilterContext *ctx, const char *cmd, const char *ar
     DynamicAudioNormalizerContext *s = ctx->priv;
     int prev_filter_size = s->filter_size;
     int ret;
+
+    if ((!strcmp(cmd, "channels") || !strcmp(cmd, "h")) && strcmp(args, "all")) {
+        AVChannelLayout layout = { 0 };
+
+        ret = av_channel_layout_from_string(&layout, args);
+        if (ret < 0)
+            return ret;
+        av_channel_layout_uninit(&layout);
+    }
 
     ret = ff_filter_process_command(ctx, cmd, args, res, res_len, flags);
     if (ret < 0)

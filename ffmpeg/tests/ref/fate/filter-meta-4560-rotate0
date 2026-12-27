@@ -1,5 +1,5 @@
-37ac32c61821fbef5ca59d71b0b02814 *tests/data/fate/filter-meta-4560-rotate0.mov
-347425 tests/data/fate/filter-meta-4560-rotate0.mov
+b8f06b479c366d9dcb7c5c138d1e5d4f *tests/data/fate/filter-meta-4560-rotate0.mov
+347855 tests/data/fate/filter-meta-4560-rotate0.mov
 #tb 0: 1/30
 #media_type 0: video
 #codec_id 0: rawvideo

@@ -10,6 +10,11 @@ FATE_API-$(CONFIG_VC1_PARSER) += fate-api-vc1-parser
 fate-api-vc1-parser: $(APITESTSDIR)/api-vc1-parser-test$(EXESUF)
 fate-api-vc1-parser: CMD = run $(APITESTSDIR)/api-vc1-parser-test$(EXESUF)
 
+FATE_API-$(CONFIG_MPEG4_DECODER) += fate-api-mpeg4-vop-clock
+fate-api-mpeg4-vop-clock: $(APITESTSDIR)/api-mpeg4-vop-clock-test$(EXESUF)
+fate-api-mpeg4-vop-clock: CMD = run $(APITESTSDIR)/api-mpeg4-vop-clock-test$(EXESUF)
+fate-api-mpeg4-vop-clock: CMP = null
+
 FATE_API-$(call ALLYES, AC3_ENCODER AC3_DECODER EAC3_DECODER AC3_FIXED_DECODER) += fate-api-ac3-flush
 fate-api-ac3-flush: $(APITESTSDIR)/api-ac3-flush-test$(EXESUF)
 fate-api-ac3-flush: CMD = run $(APITESTSDIR)/api-ac3-flush-test$(EXESUF)

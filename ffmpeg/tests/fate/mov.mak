@@ -303,6 +303,15 @@ fate-mov-g723_1-trim: CMD = transcode lavfi "anullsrc=r=8000:cl=mono:d=0.021" mo
 FATE_MOV_FFMPEG-$(call REMUX, MOV, EAC3_ENCODER AC3_PARSER LAVFI_INDEV PCM_U8_DECODER ANULLSRC_FILTER ARESAMPLE_FILTER) += fate-mov-eac3-last-frame-trim
 fate-mov-eac3-last-frame-trim: CMD = transcode lavfi "anullsrc=r=48000:cl=mono:d=0.021" mov "-auto_conversion_filters -c:a eac3" "-c copy"
 
+# Remux a dec3 with the wrong service type and missing JOC signaling.
+FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call ALLYES, EAC3_DEMUXER AC3_PARSER MP4_MUXER MOV_DEMUXER FILE_PROTOCOL) += fate-mov-eac3-dec3
+fate-mov-eac3-dec3: CLEANFILES = tests/data/mov-eac3-dec3.mp4
+fate-mov-eac3-dec3: CMD = run_with_patched_temp \
+    "$(FFMPEG) -nostdin -v error -i $(TARGET_SAMPLES)/eac3/coupling_aht.ec3 -c:a copy -frames:a 1 -fflags +bitexact -y" \
+    "$(FFMPEG) -nostdin -v error -c:a copy -y $(TARGET_PATH)/tests/data/mov-eac3-dec3.mp4 -i" mp4 2052 "\\057\\000\\000\\000" && \
+    probe -v error -show_data -show_entries stream=extradata -of compact "$$target_tmpfile" && \
+    probe -v error -show_data -show_entries stream=extradata -of compact $(TARGET_PATH)/tests/data/mov-eac3-dec3.mp4
+
 # Same trim for Vorbis, whose last 1024-sample packet is shortened to 1008.
 FATE_MOV_FFMPEG-$(call REMUX, MP4 MOV, VORBIS_ENCODER LAVFI_INDEV PCM_U8_DECODER ANULLSRC_FILTER ARESAMPLE_FILTER) += fate-mov-mp4-vorbis-trim
 fate-mov-mp4-vorbis-trim: CMD = transcode lavfi "anullsrc=r=48000:cl=stereo:d=0.021" mp4 "-auto_conversion_filters -c:a vorbis -strict -2 -use_editlist 0" "-c copy"
@@ -1113,6 +1122,34 @@ fate-mov-3gp-udta-metadata: CMD = transcode lavfi "color=s=32x32:r=1:d=1" 3gp \
      -metadata copyright-eng=Copyright" \
     "-c copy" "-show_entries format_tags:stream_tags=language,title,title-fre"
 
+# QuickTime keys are kept, generic tags replace the equivalent ones.
+# The author must not replace the artist.
+FATE_MOV_FFMPEG_FFPROBE-$(call REMUX, MOV, MPEG4_ENCODER LAVFI_INDEV COLOR_FILTER WRAPPED_AVFRAME_DECODER) += fate-mov-qt-metadata fate-mov-mdta-location
+fate-mov-qt-metadata: CMD = transcode lavfi color=s=2x2:r=1:d=1 mov "-c:v mpeg4 -threads 1 \
+     -metadata artist=Performer -metadata author=Writer \
+     -metadata com.apple.quicktime.make=Apple -metadata com.apple.quicktime.model=iPhone \
+     -metadata com.apple.quicktime.creationdate=2026-11-13T15:24:50-0800 \
+     -metadata com.apple.quicktime.location.ISO6709=+51.3889+006.8611/ \
+     -metadata com.apple.quicktime.content.identifier=Kept -metadata content.identifier=Unrelated \
+     -metadata model=Edited -metadata location=+48.8584+002.2945/" \
+    "-c copy" "-show_entries format_tags"
+
+# The rounded loci must not replace or be joined to the exact locations.
+fate-mov-mdta-location: CMD = transcode lavfi color=s=2x2:r=1:d=1 mov "-c:v mpeg4 -threads 1 \
+     -metadata location=+48.858435+002.294481/Paris -metadata location-fre=+48.858435+002.294481/Paris \
+     -metadata com.apple.quicktime.location.ISO6709=+51.388912+006.861134/ -movflags use_metadata_tags" \
+    "-c copy" "-show_entries format_tags"
+
+# The QuickTime location and capture date are written as loci and date in mp4.
+# The author, sort tags and purchase date are written to ilst.
+FATE_MOV_FFMPEG_FFPROBE-$(call REMUX, MP4 MOV, MPEG4_ENCODER LAVFI_INDEV COLOR_FILTER WRAPPED_AVFRAME_DECODER) += fate-mov-qt-metadata-mp4
+fate-mov-qt-metadata-mp4: CMD = transcode lavfi color=s=2x2:r=1:d=1 mp4 "-c:v mpeg4 -threads 1 \
+     -metadata author=Writer -metadata sort_name=Name -metadata sort_artist=Artist -metadata sort_album_artist=Album_Artist \
+     -metadata sort_album=Album -metadata sort_composer=Composer -metadata sort_show=Show -metadata purchase_date=2010-04-28 \
+     -metadata com.apple.quicktime.creationdate=2026-11-13T15:24:50-0800 \
+     -metadata com.apple.quicktime.location.ISO6709=+51.3889+006.8611/" \
+    "-c copy" "-show_entries format_tags"
+
 # yuv2 defaults to full range BT.601; a colr matrix or a decoder option still takes precedence.
 MOV_YUV2_FILTERS = COLOR FORMAT SCALE
 FATE_MOV_FFMPEG_FFPROBE-$(call FILTERDEMDECENCMUX, $(MOV_YUV2_FILTERS), MOV, RAWVIDEO, RAWVIDEO, MOV) \
@@ -1137,6 +1174,7 @@ fate-mov-yuv2-color-range: CMD = run_with_temp \
 
 # The numeric QuickTime keys keep their type through a remux, a non-number
 # stays a string. The float32 3effffff (0.49999997) must not round to 0.5.
+# The location stays exact and is not repeated as loci.
 FATE_MOV_FFMPEG_FFPROBE-$(call ALLYES, COLOR_FILTER MPEG4_ENCODER MOV_MUXER \
                                       MOV_DEMUXER FRAMECRC_MUXER         \
                                       FILE_PROTOCOL PIPE_PROTOCOL)       \
@@ -1150,6 +1188,7 @@ tests/data/mov-mdta-numeric.mov: ffmpeg$(PROGSSUF)$(EXESUF) | tests/data
 	    -metadata com.apple.quicktime.live-photo.auto=1 \
 	    -metadata com.apple.quicktime.live-photo.vitality-score=0.49999997 \
 	    -metadata com.apple.quicktime.live-photo.vitality-scoring-version=4294967296 \
+	    -metadata com.apple.quicktime.location.ISO6709=+48.858435+002.294481/ \
 	    -metadata com.apple.quicktime.location.role=north \
 	    -metadata com.apple.quicktime.rating.user=-0 \
 	    -f mov $(TARGET_PATH)/$@ -y
