@@ -22,345 +22,146 @@
 #include "config.h"
 #include "libavutil/aarch64/asm.S"
 
+// Adding 384.0 rounds to a multiple of 1/32768 and leaves the scaled sample in
+// the low mantissa bits. Subtract the bias as an integer, then saturate.
+.macro  load_bias
+        mov             w9,  #0x43c00000
+        dup             v31.4s, w9
+.endm
+
+// Convert a and b to a.8h.
+.macro  convert_8 a, b
+        fadd            \a\().4s, \a\().4s, v31.4s
+        fadd            \b\().4s, \b\().4s, v31.4s
+        sqsub           \a\().4s, \a\().4s, v31.4s
+        sqsub           \b\().4s, \b\().4s, v31.4s
+        sqxtn           \a\().4h, \a\().4s
+        sqxtn2          \a\().8h, \b\().4s
+.endm
+
+// Convert v0 and v2 to v0.8h, and v1 and v3 to v1.8h.
+.macro  convert_16
+        fadd            v0.4s,  v0.4s,  v31.4s
+        fadd            v1.4s,  v1.4s,  v31.4s
+        fadd            v2.4s,  v2.4s,  v31.4s
+        fadd            v3.4s,  v3.4s,  v31.4s
+        sqsub           v0.4s,  v0.4s,  v31.4s
+        sqsub           v1.4s,  v1.4s,  v31.4s
+        sqsub           v2.4s,  v2.4s,  v31.4s
+        sqsub           v3.4s,  v3.4s,  v31.4s
+        sqxtn           v0.4h,  v0.4s
+        sqxtn           v1.4h,  v1.4s
+        sqxtn2          v0.8h,  v2.4s
+        sqxtn2          v1.8h,  v3.4s
+.endm
+
+// The length of all functions is a nonzero multiple of 8.
+
 function swri_oldapi_conv_flt_to_s16_neon, export=1
-oldapi_conv_flt_to_s16_neon:
+        load_bias
+1:      ldp             q0,  q1,  [x1], #32
         subs            w2,  w2,  #8
-        ld1             {v0.4s}, [x1],  #16
-        fcvtzs          v4.4s,  v0.4s,  #31
-        ld1             {v1.4s}, [x1],  #16
-        fcvtzs          v5.4s,  v1.4s,  #31
-        b.eq            3f
-        ands            w12, w2,  #~15
-        b.eq            2f
-1:      subs            w12, w12, #16
-        sqrshrn         v4.4h,  v4.4s,  #16
-        ld1             {v2.4s}, [x1],  #16
-        fcvtzs          v6.4s,  v2.4s,  #31
-        sqrshrn2        v4.8h,  v5.4s,  #16
-        ld1             {v3.4s}, [x1],  #16
-        fcvtzs          v7.4s,  v3.4s,  #31
-        sqrshrn         v6.4h,  v6.4s,  #16
-        st1             {v4.8h}, [x0],  #16
-        sqrshrn2        v6.8h,  v7.4s,  #16
-        ld1             {v0.4s}, [x1],  #16
-        fcvtzs          v4.4s,  v0.4s,  #31
-        ld1             {v1.4s}, [x1],  #16
-        fcvtzs          v5.4s,  v1.4s,  #31
-        st1             {v6.8h}, [x0],  #16
+        convert_8       v0,  v1
+        str             q0,  [x0], #16
         b.ne            1b
-        ands            w2,  w2,  #15
-        b.eq            3f
-2:      ld1             {v2.4s}, [x1],  #16
-        sqrshrn         v4.4h,  v4.4s,  #16
-        fcvtzs          v6.4s,  v2.4s,  #31
-        ld1             {v3.4s}, [x1],  #16
-        sqrshrn2        v4.8h,  v5.4s,  #16
-        fcvtzs          v7.4s,  v3.4s,  #31
-        sqrshrn         v6.4h,  v6.4s,  #16
-        st1             {v4.8h}, [x0],  #16
-        sqrshrn2        v6.8h,  v7.4s,  #16
-        st1             {v6.8h}, [x0]
-        ret
-3:      sqrshrn         v4.4h,  v4.4s,  #16
-        sqrshrn2        v4.8h,  v5.4s,  #16
-        st1             {v4.8h}, [x0]
         ret
 endfunc
 
 function swri_oldapi_conv_fltp_to_s16_2ch_neon, export=1
-oldapi_conv_fltp_to_s16_2ch_neon:
+        load_bias
         ldp             x4,  x5,  [x1]
+1:      ldp             q0,  q2,  [x4], #32
+        ldp             q1,  q3,  [x5], #32
         subs            w2,  w2,  #8
-        ld1             {v0.4s},  [x4], #16
-        fcvtzs          v4.4s,  v0.4s,  #31
-        ld1             {v1.4s},  [x4], #16
-        fcvtzs          v5.4s,  v1.4s,  #31
-        ld1             {v2.4s},  [x5], #16
-        fcvtzs          v6.4s,  v2.4s,  #31
-        ld1             {v3.4s},  [x5], #16
-        fcvtzs          v7.4s,  v3.4s,  #31
-        b.eq            3f
-        ands            w12, w2,  #~15
-        b.eq            2f
-1:      subs            w12, w12, #16
-        ld1             {v16.4s}, [x4], #16
-        fcvtzs          v20.4s, v16.4s, #31
-        sri             v6.4s,  v4.4s,  #16
-        ld1             {v17.4s}, [x4], #16
-        fcvtzs          v21.4s, v17.4s, #31
-        ld1             {v18.4s}, [x5], #16
-        fcvtzs          v22.4s, v18.4s, #31
-        ld1             {v19.4s}, [x5], #16
-        sri             v7.4s,  v5.4s,  #16
-        st1             {v6.4s},  [x0], #16
-        fcvtzs          v23.4s, v19.4s, #31
-        st1             {v7.4s},  [x0], #16
-        sri             v22.4s, v20.4s, #16
-        ld1             {v0.4s},  [x4], #16
-        sri             v23.4s, v21.4s, #16
-        st1             {v22.4s}, [x0], #16
-        fcvtzs          v4.4s,  v0.4s,  #31
-        ld1             {v1.4s},  [x4], #16
-        fcvtzs          v5.4s,  v1.4s,  #31
-        ld1             {v2.4s},  [x5], #16
-        fcvtzs          v6.4s,  v2.4s,  #31
-        ld1             {v3.4s},  [x5], #16
-        fcvtzs          v7.4s,  v3.4s,  #31
-        st1             {v23.4s}, [x0], #16
+        convert_16
+        zip1            v2.8h,  v0.8h,  v1.8h
+        zip2            v3.8h,  v0.8h,  v1.8h
+        stp             q2,  q3,  [x0], #32
         b.ne            1b
-        ands            w2,  w2,  #15
-        b.eq            3f
-2:      sri             v6.4s,  v4.4s,  #16
-        ld1             {v0.4s},  [x4], #16
-        fcvtzs          v0.4s,  v0.4s,  #31
-        ld1             {v1.4s},  [x4], #16
-        fcvtzs          v1.4s,  v1.4s,  #31
-        ld1             {v2.4s},  [x5], #16
-        fcvtzs          v2.4s,  v2.4s,  #31
-        sri             v7.4s,  v5.4s,  #16
-        ld1             {v3.4s},  [x5], #16
-        fcvtzs          v3.4s,  v3.4s,  #31
-        sri             v2.4s,  v0.4s,  #16
-        st1             {v6.4s,v7.4s},  [x0], #32
-        sri             v3.4s,  v1.4s,  #16
-        st1             {v2.4s,v3.4s},  [x0], #32
-        ret
-3:      sri             v6.4s,  v4.4s,  #16
-        sri             v7.4s,  v5.4s,  #16
-        st1             {v6.4s,v7.4s},  [x0]
         ret
 endfunc
 
+// Requires at least 3 channels.
 function swri_oldapi_conv_fltp_to_s16_nch_neon, export=1
-        sxtw            x3,  w3
-        cmp             w3,  #2
-        b.eq            oldapi_conv_fltp_to_s16_2ch_neon
-        b.gt            1f
-        ldr             x1,  [x1]
-        b               oldapi_conv_flt_to_s16_neon
-1:
-        cmp             w3,  #4
-        lsl             x12, x3,  #1
-        b.lt            4f
+        load_bias
+        sbfiz           x12, x3,  #1,  #32
+        subs            w3,  w3,  #4
+        b.lt            7f
 
-5:      // 4 channels
-        ldp             x4, x5, [x1], #16
-        ldp             x6, x7, [x1], #16
+1:      // 4 channels
+        ldp             x4,  x5,  [x1], #16
+        ldp             x6,  x7,  [x1], #16
         mov             w9,  w2
         mov             x8,  x0
-        ld1             {v4.4s},        [x4], #16
-        fcvtzs          v4.4s,  v4.4s,  #31
-        ld1             {v5.4s},        [x5], #16
-        fcvtzs          v5.4s,  v5.4s,  #31
-        ld1             {v6.4s},        [x6], #16
-        fcvtzs          v6.4s, v6.4s, #31
-        ld1             {v7.4s},        [x7], #16
-        fcvtzs          v7.4s, v7.4s, #31
-6:
-        subs            w9,  w9,  #8
-        ld1             {v0.4s},        [x4], #16
-        fcvtzs          v0.4s,  v0.4s,  #31
-        sri             v5.4s,  v4.4s,  #16
-        ld1             {v1.4s},        [x5], #16
-        fcvtzs          v1.4s,  v1.4s,  #31
-        sri             v7.4s,  v6.4s,  #16
-        ld1             {v2.4s},        [x6], #16
-        fcvtzs          v2.4s,  v2.4s,  #31
-        zip1            v16.4s, v5.4s,  v7.4s
-        ld1             {v3.4s},        [x7], #16
-        fcvtzs          v3.4s,  v3.4s,  #31
-        zip2            v17.4s, v5.4s,  v7.4s
-        st1             {v16.d}[0],     [x8], x12
-        sri             v1.4s,  v0.4s,  #16
-        st1             {v16.d}[1],     [x8], x12
-        sri             v3.4s,  v2.4s,  #16
-        st1             {v17.d}[0],     [x8], x12
-        zip1            v18.4s, v1.4s,  v3.4s
-        st1             {v17.d}[1],     [x8], x12
-        zip2            v19.4s, v1.4s,  v3.4s
-        b.eq            7f
-        ld1             {v4.4s},        [x4], #16
-        fcvtzs          v4.4s,  v4.4s,  #31
-        st1             {v18.d}[0],     [x8], x12
-        ld1             {v5.4s},        [x5], #16
-        fcvtzs          v5.4s,  v5.4s,  #31
-        st1             {v18.d}[1],     [x8], x12
-        ld1             {v6.4s},    [x6], #16
-        fcvtzs          v6.4s, v6.4s, #31
-        st1             {v19.d}[0],     [x8], x12
-        ld1             {v7.4s},    [x7], #16
-        fcvtzs          v7.4s, v7.4s, #31
-        st1             {v19.d}[1],     [x8], x12
-        b               6b
-7:
-        st1             {v18.d}[0],     [x8], x12
-        st1             {v18.d}[1],     [x8], x12
-        st1             {v19.d}[0],     [x8], x12
-        st1             {v19.d}[1],     [x8], x12
+2:      ldr             q0,  [x4], #16
+        ldr             q1,  [x5], #16
+        ldr             q2,  [x6], #16
+        ldr             q3,  [x7], #16
+        subs            w9,  w9,  #4
+        convert_16
+        zip1            v2.8h,  v0.8h,  v1.8h
+        zip2            v3.8h,  v0.8h,  v1.8h
+        zip1            v0.4s,  v2.4s,  v3.4s
+        zip2            v1.4s,  v2.4s,  v3.4s
+.irp reg, 0, 1
+        mov             x10, v\reg\().d[1]
+        str             d\reg, [x8]
+        str             x10, [x8, x12]
+        add             x8,  x8,  x12, lsl #1
+.endr
+        b.ne            2b
         subs            w3,  w3,  #4
-        b.eq            end
-        cmp             w3,  #4
         add             x0,  x0,  #8
-        b.ge            5b
+        b.ge            1b
 
-4:      // 2 channels
-        cmp             w3,  #2
-        b.lt            4f
+        // The low bits of w3 still hold the number of channels left.
+        tbz             w3,  #1,  4f
+        // 2 channels
         ldp             x4,  x5,  [x1], #16
         mov             w9,  w2
         mov             x8,  x0
-        tst             w9,  #8
-        ld1             {v4.4s},        [x4], #16
-        fcvtzs          v4.4s,  v4.4s,  #31
-        ld1             {v5.4s},        [x5], #16
-        fcvtzs          v5.4s,  v5.4s,  #31
-        ld1             {v6.4s},        [x4], #16
-        fcvtzs          v6.4s,  v6.4s,  #31
-        ld1             {v7.4s},        [x5], #16
-        fcvtzs          v7.4s,  v7.4s,  #31
-        b.eq            6f
+3:      ldp             q0,  q2,  [x4], #32
+        ldp             q1,  q3,  [x5], #32
         subs            w9,  w9,  #8
-        b.eq            7f
-        sri             v5.4s,  v4.4s,  #16
-        ld1             {v4.4s},        [x4], #16
-        fcvtzs          v4.4s,  v4.4s,  #31
-        st1             {v5.s}[0],      [x8], x12
-        sri             v7.4s,  v6.4s,  #16
-        st1             {v5.s}[1],      [x8], x12
-        ld1             {v6.4s},        [x4], #16
-        fcvtzs          v6.4s,  v6.4s, #31
-        st1             {v5.s}[2],      [x8], x12
-        st1             {v5.s}[3],      [x8], x12
-        st1             {v7.s}[0],      [x8], x12
-        st1             {v7.s}[1],      [x8], x12
-        ld1             {v5.4s},        [x5], #16
-        fcvtzs          v5.4s,  v5.4s,  #31
-        st1             {v7.s}[2],      [x8], x12
-        st1             {v7.s}[3],      [x8], x12
-        ld1             {v7.4s},        [x5], #16
-        fcvtzs          v7.4s,  v7.4s,  #31
-6:
-        subs            w9,  w9,  #16
-        ld1             {v0.4s},        [x4], #16
-        sri             v5.4s,  v4.4s,  #16
-        fcvtzs          v0.4s,  v0.4s,  #31
-        ld1             {v1.4s},        [x5], #16
-        sri             v7.4s,  v6.4s,  #16
-        st1             {v5.s}[0],      [x8], x12
-        st1             {v5.s}[1],      [x8], x12
-        fcvtzs          v1.4s,  v1.4s,  #31
-        st1             {v5.s}[2],      [x8], x12
-        st1             {v5.s}[3],      [x8], x12
-        ld1             {v2.4s},        [x4], #16
-        st1             {v7.s}[0],      [x8], x12
-        fcvtzs          v2.4s,  v2.4s,  #31
-        st1             {v7.s}[1],      [x8], x12
-        ld1             {v3.4s},        [x5], #16
-        st1             {v7.s}[2],      [x8], x12
-        fcvtzs          v3.4s,  v3.4s,  #31
-        st1             {v7.s}[3],      [x8], x12
-        sri             v1.4s,  v0.4s,  #16
-        sri             v3.4s,  v2.4s,  #16
-        b.eq            6f
-        ld1             {v4.4s},        [x4], #16
-        st1             {v1.s}[0],      [x8], x12
-        fcvtzs          v4.4s,  v4.4s,  #31
-        st1             {v1.s}[1],      [x8], x12
-        ld1             {v5.4s},        [x5], #16
-        st1             {v1.s}[2],      [x8], x12
-        fcvtzs          v5.4s,  v5.4s,  #31
-        st1             {v1.s}[3],      [x8], x12
-        ld1             {v6.4s},        [x4], #16
-        st1             {v3.s}[0],      [x8], x12
-        fcvtzs          v6.4s,  v6.4s,  #31
-        st1             {v3.s}[1],      [x8], x12
-        ld1             {v7.4s},        [x5], #16
-        st1             {v3.s}[2],      [x8], x12
-        fcvtzs          v7.4s,  v7.4s,  #31
-        st1             {v3.s}[3],      [x8], x12
-        b.gt            6b
-6:
-        st1             {v1.s}[0],      [x8], x12
-        st1             {v1.s}[1],      [x8], x12
-        st1             {v1.s}[2],      [x8], x12
-        st1             {v1.s}[3],      [x8], x12
-        st1             {v3.s}[0],      [x8], x12
-        st1             {v3.s}[1],      [x8], x12
-        st1             {v3.s}[2],      [x8], x12
-        st1             {v3.s}[3],      [x8], x12
-        b               8f
-7:
-        sri             v5.4s,  v4.4s,  #16
-        sri             v7.4s,  v6.4s,  #16
-        st1             {v5.s}[0],      [x8], x12
-        st1             {v5.s}[1],      [x8], x12
-        st1             {v5.s}[2],      [x8], x12
-        st1             {v5.s}[3],      [x8], x12
-        st1             {v7.s}[0],      [x8], x12
-        st1             {v7.s}[1],      [x8], x12
-        st1             {v7.s}[2],      [x8], x12
-        st1             {v7.s}[3],      [x8], x12
-8:
-        subs            w3,  w3,  #2
+        convert_16
+        zip1            v2.8h,  v0.8h,  v1.8h
+        zip2            v3.8h,  v0.8h,  v1.8h
+.irp reg, v2.d[0], v2.d[1], v3.d[0], v3.d[1]
+        mov             x10, \reg
+        lsr             x11, x10, #32
+        str             w10, [x8]
+        str             w11, [x8, x12]
+        add             x8,  x8,  x12, lsl #1
+.endr
+        b.ne            3b
         add             x0,  x0,  #4
-        b.eq            end
 
-4:      // 1 channel
+4:      tbz             w3,  #0,  6f
+        // 1 channel
         ldr             x4,  [x1]
-        tst             w2,  #8
-        mov             w9,  w2
-        mov             x5,  x0
-        ld1             {v0.4s},        [x4], #16
-        fcvtzs          v0.4s,  v0.4s,  #31
-        ld1             {v1.4s},        [x4], #16
-        fcvtzs          v1.4s,  v1.4s,  #31
-        b.ne            8f
-6:
-        subs            w9,  w9,  #16
-        ld1             {v2.4s},        [x4], #16
-        fcvtzs          v2.4s,  v2.4s,  #31
-        ld1             {v3.4s},        [x4], #16
-        fcvtzs          v3.4s,  v3.4s,  #31
-        st1             {v0.h}[1],      [x5], x12
-        st1             {v0.h}[3],      [x5], x12
-        st1             {v0.h}[5],      [x5], x12
-        st1             {v0.h}[7],      [x5], x12
-        st1             {v1.h}[1],      [x5], x12
-        st1             {v1.h}[3],      [x5], x12
-        st1             {v1.h}[5],      [x5], x12
-        st1             {v1.h}[7],      [x5], x12
-        b.eq            7f
-        ld1             {v0.4s},        [x4], #16
-        fcvtzs          v0.4s,  v0.4s,  #31
-        ld1             {v1.4s},        [x4], #16
-        fcvtzs          v1.4s,  v1.4s,  #31
-7:
-        st1             {v2.h}[1],      [x5], x12
-        st1             {v2.h}[3],      [x5], x12
-        st1             {v2.h}[5],      [x5], x12
-        st1             {v2.h}[7],      [x5], x12
-        st1             {v3.h}[1],      [x5], x12
-        st1             {v3.h}[3],      [x5], x12
-        st1             {v3.h}[5],      [x5], x12
-        st1             {v3.h}[7],      [x5], x12
-        b.gt            6b
-        ret
-8:
-        subs            w9,  w9,  #8
-        st1             {v0.h}[1],      [x5], x12
-        st1             {v0.h}[3],      [x5], x12
-        st1             {v0.h}[5],      [x5], x12
-        st1             {v0.h}[7],      [x5], x12
-        st1             {v1.h}[1],      [x5], x12
-        st1             {v1.h}[3],      [x5], x12
-        st1             {v1.h}[5],      [x5], x12
-        st1             {v1.h}[7],      [x5], x12
-        b.eq            end
-        ld1             {v0.4s},        [x4], #16
-        fcvtzs          v0.4s,  v0.4s,  #31
-        ld1             {v1.4s},        [x4], #16
-        fcvtzs          v1.4s,  v1.4s,  #31
-        b               6b
-end:
+5:      ldp             q0,  q1,  [x4], #32
+        subs            w2,  w2,  #8
+        convert_8       v0,  v1
+.irp reg, v0.s[0], v0.s[1], v0.s[2], v0.s[3]
+        mov             w10, \reg
+        lsr             w11, w10, #16
+        strh            w10, [x0]
+        strh            w11, [x0, x12]
+        add             x0,  x0,  x12, lsl #1
+.endr
+        b.ne            5b
+6:      ret
+
+7:      // Exactly 3 channels
+        ldp             x4,  x5,  [x1]
+        ldr             x6,  [x1, #16]
+8:      ldp             q0,  q2,  [x4], #32
+        ldp             q1,  q3,  [x5], #32
+        subs            w2,  w2,  #8
+        convert_16
+        ldp             q2,  q3,  [x6], #32
+        convert_8       v2,  v3
+        st3             {v0.8h, v1.8h, v2.8h}, [x0], #48
+        b.ne            8b
         ret
 endfunc

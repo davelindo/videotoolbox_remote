@@ -526,6 +526,23 @@ static void mux_id3(void)
     av_write_frame(ctx, pkt);
 }
 
+static void mux_raw(int stream_index, int64_t dts, int64_t pkt_duration)
+{
+    uint8_t pktdata[8] = { 0 };
+    av_packet_unref(pkt);
+
+    pkt->dts = pkt->pts = dts;
+    pkt->stream_index = stream_index;
+    pkt->duration = pkt_duration;
+    pkt->flags |= AV_PKT_FLAG_KEY;
+
+    AV_WB32(pktdata + 4, pkt->pts);
+    pkt->data = pktdata;
+    pkt->size = 8;
+
+    av_interleaved_write_frame(ctx, pkt);
+}
+
 static void mux_gops(int n)
 {
     mux_frames(gop_size * n, 0);
@@ -1304,6 +1321,29 @@ int main(int argc, char **argv)
         finish();
         close_out();
     }
+
+    // Flush a fragment while a packet is still queued in the interleaver
+    // behind the samples already written for its track. The first fragment
+    // ends on a video sample claiming a duration of ten frames, so the next
+    // fragment's samples are moved past their real dts when written. The
+    // queued video packet must not end the track before them.
+    init_out("frag-end-behind-queued");
+    av_dict_set(&opts, "movflags", "+frag_custom+empty_moov+default_base_moof", 0);
+    init(0, 0);
+    mux_raw(1, 0, audio_duration);
+    mux_raw(0, 0, duration);
+    mux_raw(0, duration, duration);
+    mux_raw(0, 2 * duration, 10 * duration);
+    mux_raw(1, 3675, audio_duration);
+    av_interleaved_write_frame(ctx, NULL);
+    av_write_frame(ctx, NULL);
+    for (int i = 3; i < 7; i++)
+        mux_raw(0, i * duration, duration);
+    mux_raw(1, 9555, audio_duration);
+    mux_raw(0, 7 * duration, duration);
+    av_write_frame(ctx, NULL);
+    finish();
+    close_out();
 
     test_failed_staged_moof();
 
