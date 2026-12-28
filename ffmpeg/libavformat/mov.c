@@ -368,10 +368,10 @@ static int mov_metadata_loci(MOVContext *c, AVIOContext *pb, unsigned len)
     if (*language && strcmp(language, "und")) {
         char key2[16];
         snprintf(key2, sizeof(key2), "%s-%s", key, language);
-        av_dict_set(&c->fc->metadata, key2, buf, 0);
+        av_dict_set(&c->udta_fallback, key2, buf, 0);
     }
     c->fc->event_flags |= AVFMT_EVENT_FLAG_METADATA_UPDATED;
-    return av_dict_set(&c->fc->metadata, key, buf, 0);
+    return av_dict_set(&c->udta_fallback, key, buf, 0);
 }
 
 // 3GPP TS 26.244 user data box or tnam, after its version and flags
@@ -480,6 +480,13 @@ static int mov_read_udta_string(MOVContext *c, AVIOContext *pb, MOVAtom atom)
     case MKTAG( 'c','p','i','l'): key = "compilation";
         parse = mov_metadata_int8_no_padding; break;
     case MKTAG( 'c','p','r','t'): key = "copyright"; tgp = 1; break;
+    case MKTAG( 'd','a','t','e'):
+        if (c->trak_index < 0 && !c->itunes_metadata) {
+            key = "com.apple.quicktime.creationdate";
+            raw = 1;
+            metadata = &c->udta_fallback;
+        }
+        break;
     case MKTAG( 'd','e','s','c'): key = "description"; break;
     case MKTAG( 'd','i','s','k'): key = "disc";
         parse = mov_metadata_track_or_disc_number; break;
@@ -531,7 +538,7 @@ static int mov_read_udta_string(MOVContext *c, AVIOContext *pb, MOVAtom atom)
     case MKTAG(0xa9,'A','R','T'): key = "artist";    break;
     case MKTAG(0xa9,'P','R','D'): key = "producer";  break;
     case MKTAG(0xa9,'a','l','b'): key = "album";     break;
-    case MKTAG(0xa9,'a','u','t'): key = "artist";    break;
+    case MKTAG(0xa9,'a','u','t'): key = "author";    break;
     case MKTAG(0xa9,'c','h','p'): key = "chapter";   break;
     case MKTAG(0xa9,'c','m','t'): key = "comment";   break;
     case MKTAG(0xa9,'c','o','m'): key = "composer";  break;
@@ -4783,6 +4790,9 @@ static int64_t mov_media_sample_duration(const AVStream *st, int sample, int64_t
         return tts->duration;
     end = sample + 1 < sti->nb_index_entries ?
           sti->index_entries[sample + 1].timestamp : media_end;
+    /* The first fragment can start after a gap. */
+    if (sample + 1 == sc->stbl_index_entries && sample + 1 < sti->nb_index_entries)
+        end = FFMIN(end, sc->stbl_end);
     return FFMAX(0, av_sat_sub64(end, sti->index_entries[sample].timestamp));
 }
 
@@ -4957,7 +4967,7 @@ static int64_t mov_fragment_presentation_end(const MOVStreamContext *sc, const F
 static void mov_build_edit_timeline(MOVContext *mov, AVStream *st, int has_more)
 {
     MOVStreamContext *sc = st->priv_data;
-    const int64_t media_end = mov_media_end(sc);
+    int64_t media_end = mov_media_end(sc), track_end;
     FFStream *sti = ffstream(st);
     const AVIndexEntry *entries = sti->index_entries;
     int audio = st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO;
@@ -4973,6 +4983,14 @@ static void mov_build_edit_timeline(MOVContext *mov, AVStream *st, int has_more)
     const int fragmented = sc->stbl_index_entries < sti->nb_index_entries;
     int can_open = has_more && fragmented;
     int mapped_samples = 0;
+
+    /* A seek can read an earlier fragment after the last one indexed. */
+    if (fragmented) {
+        const int last = sti->nb_index_entries - 1;
+        media_end = FFMAX(media_end, av_sat_add64(entries[last].timestamp,
+                                                  mov_media_sample_duration(st, last, media_end)));
+    }
+    track_end = av_sat_add64(media_end, sc->dts_shift);
 
     sc->open_edit = NULL;
     sc->edit_read_end = INT64_MIN;
@@ -5003,14 +5021,14 @@ static void mov_build_edit_timeline(MOVContext *mov, AVStream *st, int has_more)
         // accumulated duration of all samples (ISO/IEC 14496-12:2026 8.6.6.1).
         // Specified for fragmented movies, but files flattened from them keep it.
         if (!authored_duration && start >= 0 && last)
-            duration = av_clip64(sc->track_end, 0, INT64_MAX - start);
+            duration = av_clip64(track_end, 0, INT64_MAX - start);
         /* Like QuickTime, the last media edit extends over the fragments. */
         if (extend) {
             /* Before the first fragment, the table's reordered tail counts. */
             int from = fragmented ? sc->stbl_index_entries : 0;
             int64_t end = video ? mov_fragment_presentation_end(sc, sti, from, sti->nb_index_entries,
-                                                                sc->track_end)
-                                : sc->track_end;
+                                                                track_end)
+                                : track_end;
             int64_t available = av_sat_sub64(end, start);
 
             if (fragment_media || available > duration) {
@@ -5445,6 +5463,8 @@ static int mov_build_index(MOVContext *mov, AVStream *st)
     unsigned int stps_index = 0;
     unsigned int i, j;
     uint64_t stream_size = 0;
+    int64_t first_pts = INT64_MAX, last_pts = INT64_MIN;
+    int reordered = 0;
 
     int ret = build_open_gop_key_points(st);
 
@@ -5581,6 +5601,12 @@ static int mov_build_index(MOVContext *mov, AVStream *st)
                             current_offset, current_dts, sample_size, distance, keyframe);
                     if (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && sti->nb_index_entries < 100)
                         ff_rfps_add_frame(mov->fc, st, current_dts);
+                    if (sc->sample_offsets_count) {
+                        int64_t pts = mov_sample_pts(sc, sti, sti->nb_index_entries - 1);
+                        reordered |= pts < last_pts;
+                        first_pts = FFMIN(first_pts, pts);
+                        last_pts  = FFMAX(last_pts, pts);
+                    }
                 }
 
                 current_offset += sample_size;
@@ -5712,6 +5738,19 @@ static int mov_build_index(MOVContext *mov, AVStream *st)
         if (sc->tts_data) {
             st->start_time = av_sat_add64(st->start_time, sc->tts_data[0].offset);
         }
+    }
+
+    /* The deltas of reordered video need not add up to its presented duration.
+     * QuickTime can extend the last one to the end of the last frame. */
+    if (reordered && st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
+        sc->stts_count && sc->tts_count == sti->nb_index_entries) {
+        /* Not with pictures before the first decode time: the deltas then
+         * end after the last frame. */
+        if (sc->track_end > last_pts && first_pts >= 0)
+            last_pts = sc->track_end;
+        else
+            last_pts = av_sat_add64(last_pts, sc->tts_data[sc->tts_count - 1].duration);
+        st->duration = sc->media_duration = av_sat_sub64(last_pts, first_pts);
     }
 
     mov_estimate_video_delay(mov, st);
@@ -11959,6 +11998,7 @@ static int mov_read_close(AVFormatContext *s)
     mov->dv_fctx = NULL;
 
     mov_free_meta_keys(mov);
+    av_dict_free(&mov->udta_fallback);
 
     av_freep(&mov->trex_data);
     av_freep(&mov->bitrates);
@@ -13637,6 +13677,10 @@ static int mov_read_header(AVFormatContext *s)
         av_log(s, AV_LOG_ERROR, "moov atom not found\n");
         return AVERROR_INVALIDDATA;
     }
+    err = av_dict_copy(&s->metadata, mov->udta_fallback, AV_DICT_DONT_OVERWRITE);
+    av_dict_free(&mov->udta_fallback);
+    if (err < 0)
+        return err;
     av_log(mov->fc, AV_LOG_TRACE, "on_parse_exit_offset=%"PRId64"\n", avio_tell(pb));
 
     if (mov->found_iloc && mov->found_iinf) {
@@ -14054,9 +14098,9 @@ static int mov_audio_trim(MOVContext *mov, AVStream *st, AVPacket *pkt,
     }
     if (!ends || rate <= 0)
         return 0;
-    /* A short final block can occupy a full slot in the sample table. */
-    if (!full || !ff_mov_has_variable_frame_size(st->codecpar->codec_id))
-        full = FFMAX(full, av_rescale_rnd(duration, rate, sc->time_scale, AV_ROUND_DOWN));
+    /* The table duration is a fallback when no coded sample count is available. */
+    if (full <= 0)
+        full = av_rescale_rnd(duration, rate, sc->time_scale, AV_ROUND_DOWN);
     if (full <= 0)
         return 0;
 

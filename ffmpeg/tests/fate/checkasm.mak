@@ -106,6 +106,9 @@ FATE_CHECKASM = fate-checkasm-aacencdsp                                 \
                 fate-checkasm-vvc_pred                                  \
                 fate-checkasm-vvc_sao                                   \
 
+FATE_CHECKASM-$(CONFIG_SWRESAMPLE) += fate-checkasm-swri_audio_convert
+FATE_CHECKASM += $(FATE_CHECKASM-yes)
+
 $(FATE_CHECKASM): tests/checkasm/checkasm$(EXESUF)
 $(FATE_CHECKASM): CMD = run tests/checkasm/checkasm$(EXESUF) --test=$(@:fate-checkasm-%=%)
 $(FATE_CHECKASM): CMP = null

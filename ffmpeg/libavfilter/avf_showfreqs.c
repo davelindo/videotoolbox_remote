@@ -227,8 +227,10 @@ static int config_output(AVFilterLink *outlink)
 
     if (strcmp(s->ch_layout_str, "all")) {
         int nb_draw_channels = 0;
-        av_channel_layout_from_string(&s->ch_layout,
-                                      s->ch_layout_str);
+        ret = av_channel_layout_from_string(&s->ch_layout,
+                                            s->ch_layout_str);
+        if (ret < 0)
+            return ret;
 
         for (int ch = 0; ch < s->nb_channels; ch++) {
             const enum AVChannel channel = av_channel_layout_channel_from_index(&inlink->ch_layout, ch);

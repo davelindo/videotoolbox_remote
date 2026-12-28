@@ -275,6 +275,11 @@ fate-mov-flac-fragmented: CMD = transcode lavfi "aevalsrc=0.1|0.2:s=96000:d=0.05
 FATE_MOV_FFMPEG-$(call REMUX, MP4 MOV, OPUS_ENCODER LAVFI_INDEV PCM_U8_DECODER ANULLSRC_FILTER ARESAMPLE_FILTER) += fate-mov-mp4-opus-trim
 fate-mov-mp4-opus-trim: CMD = transcode lavfi "anullsrc=r=48000:cl=stereo:d=0.021" mp4 "-auto_conversion_filters -c:a opus -strict -2 -use_editlist 0" "-c copy"
 
+# Each fragment has a roll group, that counts the packets of the one before.
+FATE_MOV_FFMPEG_SAMPLES-$(call REMUX, MP4 MOV, MPEGTS_DEMUXER OPUS_PARSER) += fate-mov-mp4-opus-frag-roll
+fate-mov-mp4-opus-frag-roll: CMD = transcode mpegts $(TARGET_SAMPLES)/opus/test-8-7.1.opus-small.ts mp4 \
+    "-map 0:a -c copy -frames:a 10 -frag_duration 100000 -movflags +delay_moov" "-c copy"
+
 # MOV uses a Core Audio cookie in wave instead of the MP4 dOps box.
 FATE_MOV_FFMPEG_FFPROBE-$(call REMUX, MOV MOV, OPUS_ENCODER LAVFI_INDEV PCM_U8_DECODER ANULLSRC_FILTER ARESAMPLE_FILTER) += fate-mov-opus-wave
 fate-mov-opus-wave: CMD = transcode lavfi "anullsrc=r=48000:cl=stereo:d=0.021" mov "-auto_conversion_filters -c:a opus -strict -2 -use_editlist 0" "-c copy" \
@@ -302,6 +307,15 @@ fate-mov-g723_1-trim: CMD = transcode lavfi "anullsrc=r=8000:cl=mono:d=0.021" mo
 # gives it the duration its trim needs, also when it is the only frame.
 FATE_MOV_FFMPEG-$(call REMUX, MOV, EAC3_ENCODER AC3_PARSER LAVFI_INDEV PCM_U8_DECODER ANULLSRC_FILTER ARESAMPLE_FILTER) += fate-mov-eac3-last-frame-trim
 fate-mov-eac3-last-frame-trim: CMD = transcode lavfi "anullsrc=r=48000:cl=mono:d=0.021" mov "-auto_conversion_filters -c:a eac3" "-c copy"
+
+# Remux a dec3 with the wrong service type and missing JOC signaling.
+FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call ALLYES, EAC3_DEMUXER AC3_PARSER MP4_MUXER MOV_DEMUXER FILE_PROTOCOL) += fate-mov-eac3-dec3
+fate-mov-eac3-dec3: CLEANFILES = tests/data/mov-eac3-dec3.mp4
+fate-mov-eac3-dec3: CMD = run_with_patched_temp \
+    "$(FFMPEG) -nostdin -v error -i $(TARGET_SAMPLES)/eac3/coupling_aht.ec3 -c:a copy -frames:a 1 -fflags +bitexact -y" \
+    "$(FFMPEG) -nostdin -v error -c:a copy -y $(TARGET_PATH)/tests/data/mov-eac3-dec3.mp4 -i" mp4 2052 "\\057\\000\\000\\000" && \
+    probe -v error -show_data -show_entries stream=extradata -of compact "$$target_tmpfile" && \
+    probe -v error -show_data -show_entries stream=extradata -of compact $(TARGET_PATH)/tests/data/mov-eac3-dec3.mp4
 
 # Same trim for Vorbis, whose last 1024-sample packet is shortened to 1008.
 FATE_MOV_FFMPEG-$(call REMUX, MP4 MOV, VORBIS_ENCODER LAVFI_INDEV PCM_U8_DECODER ANULLSRC_FILTER ARESAMPLE_FILTER) += fate-mov-mp4-vorbis-trim
@@ -450,30 +464,33 @@ fate-mov-mp4-ctts-seek-two-tracks: CMD = run_with_temp \
 # Use the presentation time to choose the companion audio edit.
 # Frame threading can change the order in which the two decoders return frames.
 FATE_MOV_FFMPEG_FFPROBE-$(call ALLYES, TESTSRC2_FILTER SINE_FILTER ARESAMPLE_FILTER \
-                                      MPEG4_ENCODER MPEG4_DECODER ALAC_ENCODER ALAC_DECODER MP4_MUXER MOV_DEMUXER \
+                                      MPEG4_ENCODER MPEG4_DECODER ALAC_ENCODER ALAC_DECODER SETTS_BSF MP4_MUXER MOV_DEMUXER \
                                       FILE_PROTOCOL) += fate-mov-video-edit-seek-audio
 # With two workers the first and last audio packets go to the same worker.
+# The second video edit takes the place of the timecode reference.
 fate-mov-video-edit-seek-audio: THREADS = 2
 fate-mov-video-edit-seek-audio: CMD = cleanfiles="$$cleanfiles $$outfile.frames" && run_with_patched_temp \
     "$(FFMPEG) -nostdin -v error -filter_complex testsrc2=s=32x32:r=2:d=3[v];sine=r=48000:d=3[a] -map [v] -map [a] \
     -c:v mpeg4 -bf 0 -g 1 -c:a alac -ar 48000 -threads 1 -flags +bitexact -fflags +bitexact \
-    -movie_timescale 1000 -video_track_timescale 1000 -output_ts_offset 1 -movflags +faststart -y" \
+    -movie_timescale 1000 -video_track_timescale 1000 -bsf:a setts=ts=TS+48000 -timecode 00:00:00:00 -write_tmcd 1 \
+    -movflags +faststart -y" \
     "ffprobe$(PROGSSUF)$(EXESUF) -bitexact -threads $$threads -v error -read_intervals 0.1% -show_entries frame=media_type,pts,nb_samples -of csv=p=0" mp4 \
-    268 "\\000\\000\\000\\144\\000\\000\\000\\000\\000\\001\\000\\000\\000\\000\\000\\144\\000\\000\\003\\266\\000\\001\\000\\000" \
-    926 "\\000\\000\\000\\144\\000\\000\\000\\000\\000\\001\\000\\000\\000\\000\\000\\144\\000\\000\\273\\200\\000\\001\\000\\000" > "$$outfile.frames" && \
+    247 "\\060" 255 "\\050" 267 "\\002" \
+    268 "\\000\\000\\000\\144\\000\\000\\000\\000\\000\\001\\000\\000\\000\\000\\000\\144\\000\\000\\003\\266\\000\\001\\000\\000\\000\\000\\000\\010free" \
+    938 "\\000\\000\\000\\144\\000\\000\\000\\000\\000\\001\\000\\000\\000\\000\\000\\144\\000\\000\\273\\200\\000\\001\\000\\000" > "$$outfile.frames" && \
     grep -v "^audio," "$$outfile.frames" && grep "^audio," "$$outfile.frames"
 
 # A reordered video track without an edit can land on PTS after an audio cut.
 FATE_MOV_FFMPEG_FFPROBE-$(call ALLYES, TESTSRC2_FILTER SINE_FILTER ARESAMPLE_FILTER \
-                                      MPEG2VIDEO_ENCODER MPEG2VIDEO_DECODER ALAC_ENCODER ALAC_DECODER MP4_MUXER MOV_DEMUXER \
+                                      MPEG2VIDEO_ENCODER MPEG2VIDEO_DECODER ALAC_ENCODER ALAC_DECODER SETTS_BSF MP4_MUXER MOV_DEMUXER \
                                       FILE_PROTOCOL) += fate-mov-video-unedited-seek-audio
 fate-mov-video-unedited-seek-audio: CMD = cleanfiles="$$cleanfiles $$outfile.frames" && run_with_patched_temp \
     "$(FFMPEG) -nostdin -v error -filter_complex testsrc2=s=64x64:r=10:d=3[v];sine=r=48000:d=3[a] -map [v] -map [a] \
     -c:v mpeg2video -bf 2 -g 6 -c:a alac -ar 48000 -threads 1 -flags +bitexact -fflags +bitexact \
-    -movie_timescale 1000 -video_track_timescale 1000 -output_ts_offset 1 -movflags +faststart -y" \
+    -movie_timescale 1000 -video_track_timescale 1000 -bsf:a setts=ts=TS+48000 -movflags +faststart -y" \
     "ffprobe$(PROGSSUF)$(EXESUF) -bitexact -threads $$threads -v error -read_intervals 0.7% -show_entries frame=media_type,pts,nb_samples -of csv=p=0" mp4 \
     256 "free" \
-    1325 "\\000\\000\\002\\212\\000\\000\\000\\000\\000\\001\\000\\000\\000\\000\\003\\350\\000\\000\\273\\200\\000\\001\\000\\000" > "$$outfile.frames" && \
+    1273 "\\000\\000\\002\\212\\000\\000\\000\\000\\000\\001\\000\\000\\000\\000\\003\\350\\000\\000\\273\\200\\000\\001\\000\\000" > "$$outfile.frames" && \
     awk -F, "!seen[\$$1]++" "$$outfile.frames"
 
 # Like QuickTime, samples sharing a presentation time last until the next one.
@@ -495,12 +512,12 @@ fate-mov-frag-after-moov-edit: CMD = run_with_patched_temp \
     272 "\\000\\000\\000\\310"
 
 # A dwell (rate 0) edit presents no media, like an empty edit.
-FATE_MOV_FFMPEG_FFPROBE-$(call ALLYES, TESTSRC2_FILTER MPEG4_ENCODER MP4_MUXER MOV_DEMUXER FILE_PROTOCOL) += fate-mov-mp4-dwell-edit
+FATE_MOV_FFMPEG_FFPROBE-$(call ALLYES, SINE_FILTER ASPLIT_FILTER PCM_S16LE_ENCODER SETTS_BSF MP4_MUXER MOV_DEMUXER FILE_PROTOCOL) += fate-mov-mp4-dwell-edit
 fate-mov-mp4-dwell-edit: CMD = run_with_patched_temp \
-    "$(FFMPEG) -nostdin -v error -filter_complex testsrc2=s=32x32:r=4:d=1 -output_ts_offset 1 \
-    -c:v mpeg4 -threads 1 -flags +bitexact -fflags +bitexact -y" \
-    "ffprobe$(PROGSSUF)$(EXESUF) -v error -show_entries packet=pts,duration,flags -of compact" mp4 \
-    1554 "\\0000\\0000\\0000\\0000\\0000\\0000"
+    "$(FFMPEG) -nostdin -v error -filter_complex sine=r=4000:samples_per_frame=1000:d=1,asplit \
+    -c:a pcm_s16le -bsf:a:1 setts=ts=TS+4000 -flags +bitexact -fflags +bitexact -y" \
+    "ffprobe$(PROGSSUF)$(EXESUF) -v error -select_streams a:1 -show_entries packet=pts,duration,flags -of compact" mp4 \
+    16755 "\\0000\\0000\\0000\\0000\\0000\\0000"
 
 # Seek with the pre-roll in VVC with gradual decoding refresh: the GDR key
 # sample before the target recovers 51 pictures later, after the target. A
@@ -586,6 +603,13 @@ fate-mov-mp4-fragmented-ttml-dfxp: CMD = transcode srt $(TARGET_SAMPLES)/sub/Sub
   "-select_streams s -of csv -show_packets -show_data_hash crc32" \
   "-f lavfi -i smptehdbars=duration=24.5245:size=320x180:rate=24000/1001,format=yuv420p" \
   "" "" "data"
+
+# The live manifest waits for the extradata, like the delayed moov.
+FATE_MOV_FFMPEG_SAMPLES-$(call ALLYES, AAC_DEMUXER AAC_PARSER AAC_ADTSTOASC_BSF ISMV_MUXER FILE_PROTOCOL PIPE_PROTOCOL) += fate-mov-isml-delay-moov
+fate-mov-isml-delay-moov: CMD = ffmpeg -i $(TARGET_SAMPLES)/audiomatch/tones_afconvert_16000_mono_aac_lc.adts \
+    -c copy -bsf:a aac_adtstoasc -movflags isml+delay_moov -f ismv - | grep -a -c "name=\"CodecPrivateData\" value=\"1408\""
+fate-mov-isml-delay-moov: CMP = oneline
+fate-mov-isml-delay-moov: REF = 1
 
 FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call ALLYES, ASF_DEMUXER MOV_DEMUXER ISMV_MUXER WMAV2_DECODER WMAPRO_DECODER FILE_PROTOCOL PIPE_PROTOCOL) += fate-mov-ismv-wma
 fate-mov-ismv-wma: CMD = cleanfiles="$$cleanfiles $$outfile.ismv" && \
@@ -847,9 +871,51 @@ FATE_MOV_FFMPEG_SAMPLES-$(call REMUX, MP4 MOV, H264_PARSER) \
                           += fate-mov-mp4-multiple-stsd-muxing
 fate-mov-mp4-multiple-stsd-muxing: CMD = transcode mov $(TARGET_SAMPLES)/h264/extradata-reload-multi-stsd.mov mp4 "-c:v copy" "-c:v copy"
 
+# Preserve the complete edit when copying the short final ALAC packet.
+FATE_MOV_FFMPEG_SAMPLES-$(call ALLYES, MOV_DEMUXER MOV_MUXER ALAC_DECODER PCM_S16LE_ENCODER ARESAMPLE_FILTER MD5_MUXER FILE_PROTOCOL PIPE_PROTOCOL) += fate-mov-alac-edit-end-remux
+fate-mov-alac-edit-end-remux: CMD = transcode mov $(TARGET_SAMPLES)/mov/alac.mov mov \
+    "-map 0:a -c:a copy -use_editlist 1 -movie_timescale 48000 -frag_duration 1000000" \
+    "-map 0:a -af aresample -c:a pcm_s16le" "" "" "" "" md5
+
+# Decode the shortened final ALAC sample from a pipe.
+FATE_MOV_FFMPEG_SAMPLES-$(call ALLYES, MOV_DEMUXER MOV_MUXER ALAC_DECODER PCM_S16LE_ENCODER ARESAMPLE_FILTER MD5_MUXER FILE_PROTOCOL PIPE_PROTOCOL) += fate-mov-alac-edit-end-empty
+fate-mov-alac-edit-end-empty: CMD = md5 -i $(TARGET_SAMPLES)/mov/alac.mov \
+    -map 0:a -c:a copy -use_editlist 1 -movie_timescale 48000 -movflags +delay_moov -bitexact -f mov \
+    && ffmpeg -i pipe:0 -map 0:a -af aresample -c:a pcm_s16le -f md5 - < "$$encfile"
+
+# An edit shorter than one tick of the movie clock is kept at one tick.
+FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call ALLYES, MOV_DEMUXER MOV_MUXER AAC_DECODER SETTS_BSF FILE_PROTOCOL) += fate-mov-aac-rounded-end
+fate-mov-aac-rounded-end: CMP = oneline
+fate-mov-aac-rounded-end: REF = 48
+fate-mov-aac-rounded-end: CMD = cleanfiles="$$cleanfiles $$outfile.mov" && \
+    ffmpeg -ignore_editlist 1 -i $(TARGET_SAMPLES)/mov/aac-fragmented-v1.mov -map 0:a -frames:a 2 -c:a copy \
+    -bsf:a "setts=time_base=1/48000:prescale=1:ts=N*1024-1024:duration=if(eq(N\,1)\,32\,1024)" \
+    -use_editlist 1 -movie_timescale 1000 -avoid_negative_ts disabled -f mov -y "$$(target_path "$$outfile.mov")" && \
+    probe -v error -select_streams a -show_entries frame=nb_samples -of csv=p=0 \
+        "$$(target_path "$$outfile.mov")" | tail -n 1
+
+# Pictures before the first decode time do not lengthen the duration.
+FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call ALLYES, MOV_DEMUXER MP4_MUXER FILE_PROTOCOL) += fate-mov-neg-cts-leading-duration
+fate-mov-neg-cts-leading-duration: CMP = oneline
+fate-mov-neg-cts-leading-duration: REF = 98304
+fate-mov-neg-cts-leading-duration: CMD = cleanfiles="$$cleanfiles $$outfile.mp4" && \
+    ffmpeg -ss 3 -i $(TARGET_SAMPLES)/mov/test_iibbibb_neg_ctts.mp4 -map 0:v -frames:v 6 -c:v copy \
+    -movflags +negative_cts_offsets -use_editlist 0 -f mp4 -y "$$(target_path "$$outfile.mp4")" && \
+    probe -v error -select_streams v -show_entries stream=duration_ts -of csv=p=0 "$$(target_path "$$outfile.mp4")"
+
+# A populated initial table may contain only AAC priming.
+FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call ALLYES, FFMPEG FFPROBE MOV_DEMUXER MOV_MUXER AAC_DECODER FILE_PROTOCOL) += fate-mov-aac-priming-before-first-cut
+fate-mov-aac-priming-before-first-cut: CMD = md5 -i $(TARGET_SAMPLES)/gapless/102400samples_qt-lc-aac.m4a \
+    -map 0:a -c:a copy -use_editlist 1 -movie_timescale 44100 -movflags +frag_every_frame -bitexact -f mov \
+    && probe -v error -select_streams a:0 -show_entries frame=nb_samples -of csv=p=0 \
+        "$$(target_path "$$encfile")" | awk "{ total += \$$1 } END { print total }"
+
 # ALAC config stored in the wave atom without an atom header
 FATE_MOV_FFMPEG_SAMPLES-$(call REMUX, MP4 MOV, ALAC_DECODER) += fate-mov-alac-bare-wave-remux
 fate-mov-alac-bare-wave-remux: CMD = transcode mov $(TARGET_SAMPLES)/mov/01snd09.mov mp4 "-c copy -frames:a 1" "-c copy"
+
+FATE_MOV_FFMPEG_SAMPLES-$(call REMUX, MOV) += fate-mov-alac-remux
+fate-mov-alac-remux: CMD = transcode mov $(TARGET_SAMPLES)/lossless-audio/inside.m4a mov "-map 0:a -c copy -frames:a 1" "-c copy"
 
 FATE_MOV_FFMPEG_SAMPLES-$(call REMUX, MP4 MOV, AAC_PARSER) \
                           += fate-mov-mp4-edst-remainder
@@ -1019,7 +1085,7 @@ $(MOV_MACE6_TRIM): CMD = cleanfiles="$$cleanfiles $$outfile.mov" && \
 $(MOV_MACE6_TRIM): CMP = oneline
 $(MOV_MACE6_TRIM): REF = e534031c975afd18f7b153f309210999
 
-# A rounded-up edit must not trim the blocks in the last grouped packet.
+# The edit is rounded down on the coarser movie clock and trims the last block.
 FATE_MOV_FFMPEG-$(call REMUX, MOV, ADPCM_IMA_QT_ENCODER ADPCM_IMA_QT_DECODER WAV_DEMUXER PCM_S16LE_DECODER PCM_S16LE_ENCODER ARESAMPLE_FILTER ATRIM_FILTER) \
                           += fate-mov-ima4-rounded-end
 fate-mov-ima4-rounded-end: tests/data/asynth-48000-1.wav
@@ -1053,7 +1119,7 @@ fate-mov-vfr: CMD = md5 -filter_complex testsrc=size=2x2:duration=1,setpts=N*N:s
 FATE_MOV_FFMPEG-$(call TRANSCODE, DFPWM, MOV, LAVFI_INDEV SINE_FILTER ATRIM_FILTER PCM_S16LE_DECODER ARESAMPLE_FILTER) += fate-mov-dfpwm-last-packet
 fate-mov-dfpwm-last-packet: CMD = transcode lavfi "sine=r=48000,atrim=end_sample=85" mov "-auto_conversion_filters -c:a dfpwm -movie_timescale 48000" "-c copy"
 fate-mov-vfr: CMP = oneline
-fate-mov-vfr: REF = d9879ba6d2a4764aca8387bde1a2870c
+fate-mov-vfr: REF = 77864128b6a824f6f3f1ea70c1877551
 
 # Probed trims at the SBR core rate follow the output rate.
 FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call ALLYES, AAC_DEMUXER AAC_ADTSTOASC_BSF SETTS_BSF MP4_MUXER \
@@ -1113,6 +1179,34 @@ fate-mov-3gp-udta-metadata: CMD = transcode lavfi "color=s=32x32:r=1:d=1" 3gp \
      -metadata copyright-eng=Copyright" \
     "-c copy" "-show_entries format_tags:stream_tags=language,title,title-fre"
 
+# QuickTime keys are kept, generic tags replace the equivalent ones.
+# The author must not replace the artist.
+FATE_MOV_FFMPEG_FFPROBE-$(call REMUX, MOV, MPEG4_ENCODER LAVFI_INDEV COLOR_FILTER WRAPPED_AVFRAME_DECODER) += fate-mov-qt-metadata fate-mov-mdta-location
+fate-mov-qt-metadata: CMD = transcode lavfi color=s=2x2:r=1:d=1 mov "-c:v mpeg4 -threads 1 \
+     -metadata artist=Performer -metadata author=Writer \
+     -metadata com.apple.quicktime.make=Apple -metadata com.apple.quicktime.model=iPhone \
+     -metadata com.apple.quicktime.creationdate=2026-11-13T15:24:50-0800 \
+     -metadata com.apple.quicktime.location.ISO6709=+51.3889+006.8611/ \
+     -metadata com.apple.quicktime.content.identifier=Kept -metadata content.identifier=Unrelated \
+     -metadata model=Edited -metadata location=+48.8584+002.2945/" \
+    "-c copy" "-show_entries format_tags"
+
+# The rounded loci must not replace or be joined to the exact locations.
+fate-mov-mdta-location: CMD = transcode lavfi color=s=2x2:r=1:d=1 mov "-c:v mpeg4 -threads 1 \
+     -metadata location=+48.858435+002.294481/Paris -metadata location-fre=+48.858435+002.294481/Paris \
+     -metadata com.apple.quicktime.location.ISO6709=+51.388912+006.861134/ -movflags use_metadata_tags" \
+    "-c copy" "-show_entries format_tags"
+
+# The QuickTime location and capture date are written as loci and date in mp4.
+# The author, sort tags and purchase date are written to ilst.
+FATE_MOV_FFMPEG_FFPROBE-$(call REMUX, MP4 MOV, MPEG4_ENCODER LAVFI_INDEV COLOR_FILTER WRAPPED_AVFRAME_DECODER) += fate-mov-qt-metadata-mp4
+fate-mov-qt-metadata-mp4: CMD = transcode lavfi color=s=2x2:r=1:d=1 mp4 "-c:v mpeg4 -threads 1 \
+     -metadata author=Writer -metadata sort_name=Name -metadata sort_artist=Artist -metadata sort_album_artist=Album_Artist \
+     -metadata sort_album=Album -metadata sort_composer=Composer -metadata sort_show=Show -metadata purchase_date=2010-04-28 \
+     -metadata com.apple.quicktime.creationdate=2026-11-13T15:24:50-0800 \
+     -metadata com.apple.quicktime.location.ISO6709=+51.3889+006.8611/" \
+    "-c copy" "-show_entries format_tags"
+
 # yuv2 defaults to full range BT.601; a colr matrix or a decoder option still takes precedence.
 MOV_YUV2_FILTERS = COLOR FORMAT SCALE
 FATE_MOV_FFMPEG_FFPROBE-$(call FILTERDEMDECENCMUX, $(MOV_YUV2_FILTERS), MOV, RAWVIDEO, RAWVIDEO, MOV) \
@@ -1137,6 +1231,7 @@ fate-mov-yuv2-color-range: CMD = run_with_temp \
 
 # The numeric QuickTime keys keep their type through a remux, a non-number
 # stays a string. The float32 3effffff (0.49999997) must not round to 0.5.
+# The location stays exact and is not repeated as loci.
 FATE_MOV_FFMPEG_FFPROBE-$(call ALLYES, COLOR_FILTER MPEG4_ENCODER MOV_MUXER \
                                       MOV_DEMUXER FRAMECRC_MUXER         \
                                       FILE_PROTOCOL PIPE_PROTOCOL)       \
@@ -1150,6 +1245,7 @@ tests/data/mov-mdta-numeric.mov: ffmpeg$(PROGSSUF)$(EXESUF) | tests/data
 	    -metadata com.apple.quicktime.live-photo.auto=1 \
 	    -metadata com.apple.quicktime.live-photo.vitality-score=0.49999997 \
 	    -metadata com.apple.quicktime.live-photo.vitality-scoring-version=4294967296 \
+	    -metadata com.apple.quicktime.location.ISO6709=+48.858435+002.294481/ \
 	    -metadata com.apple.quicktime.location.role=north \
 	    -metadata com.apple.quicktime.rating.user=-0 \
 	    -f mov $(TARGET_PATH)/$@ -y
@@ -1213,18 +1309,12 @@ MOV_NOELST_VIDEO_DELAY = -map [v] -map [a] -fps_mode passthrough \
 FATE_MOV_FFMPEG_FFPROBE-$(call ALLYES, $(MOV_NOELST_VIDEO_DELAY_COMPONENTS) MOV_DEMUXER) \
                                     += fate-mov-mp4-noelst-video-delay
 
-# Without edit lists, video starting 0.5 s after the audio keeps its delay in
-# the composition offsets, and the durations cover the delayed last frame.
+# Negative composition offsets hold the reorder delay only: without an edit
+# list, video starting 0.5 s after the audio loses its delay.
 fate-mov-mp4-noelst-video-delay: CMD = run_with_temp \
     "$(FFMPEG) -nostdin -v error -filter_complex $(MOV_NOELST_VIDEO_DELAY_FILTER) $(MOV_NOELST_VIDEO_DELAY) -y" \
     "ffprobe$(PROGSSUF)$(EXESUF) -show_entries format=duration:stream=index,start_time:packet=stream_index,pts,dts \
     -print_format compact -v 0" mp4
-
-# Include container headers: the MOV demuxer caps stream duration to the
-# stts duration, so the packet probe above cannot check the mdhd extension.
-FATE_MOV_FFMPEG-$(call ALLYES, $(MOV_NOELST_VIDEO_DELAY_COMPONENTS)) \
-                += fate-mov-mp4-noelst-video-delay-md5
-fate-mov-mp4-noelst-video-delay-md5: CMD = md5 -filter_complex "$(MOV_NOELST_VIDEO_DELAY_FILTER)" $(MOV_NOELST_VIDEO_DELAY)
 
 FATE_MOV_FFMPEG_FFPROBE-$(call ALLYES, COLOR_FILTER SETPTS_FILTER SINE_FILTER \
                                       ASETPTS_FILTER ARESAMPLE_FILTER MPEG4_ENCODER \
@@ -1272,6 +1362,27 @@ FATE_MOV_FFMPEG_SAMPLES-$(call REMUX, MP4 MXF, MOV_DEMUXER H264_DECODER H264_PAR
 # The first fragment waits for audio, so its leading picture is composed at tfdt.
 fate-mov-mp4-frag-open-gop-wait: CMD = transcode mxf $(TARGET_SAMPLES)/h264/SonyXAVC_LongGOP_green_pixelation_early_Frames.MXF mp4 \
     "-map 0:v -map 0:a:0 -c copy -movflags +negative_cts_offsets+delay_moov -use_editlist 0 -frag_size 1 -write_btrt 0" "-c copy"
+
+# A video track that starts after the audio gets a longer first sample.
+FATE_MOV_FFMPEG_SAMPLES-$(call REMUX, MP4 MOV, SETTS_BSF) += fate-mov-mp4-video-late-start
+fate-mov-mp4-video-late-start: CMD = transcode mov $(TARGET_SAMPLES)/filter/cropdetect.mp4 mp4 \
+    "-c copy -bsf:v setts=pts=PTS+1200:dts=DTS+1200 -t 0.2 -write_btrt 0" "-c copy"
+
+# The same after audio fragments were written.
+FATE_MOV_FFMPEG_SAMPLES-$(call REMUX, MP4 MOV, SETTS_BSF) += fate-mov-mp4-frag-video-late-start
+fate-mov-mp4-frag-video-late-start: CMD = transcode mov $(TARGET_SAMPLES)/filter/cropdetect.mp4 mp4 \
+    "-c copy -bsf:v setts=pts=PTS+1200:dts=DTS+1200 -t 0.2 -movflags empty_moov -frag_duration 40000" "-c copy"
+
+# Fragments written while the video has no buffered sample keep its timestamps.
+FATE_MOV_FFMPEG_SAMPLES-$(call REMUX, MP4 MOV) += fate-mov-mp4-hybrid-frag-every-frame
+fate-mov-mp4-hybrid-frag-every-frame: CMD = transcode mov $(TARGET_SAMPLES)/mov/amve.mov mp4 \
+    "-map 0:v -map 1:a -c copy -frames:v 12 -movflags +hybrid_fragmented+frag_every_frame" "-c copy" "" \
+    "-i $(TARGET_SAMPLES)/mov/aac-2048-priming.mov"
+
+# The start shared by the tracks is not in the durations and indexes either.
+FATE_MOV_FFMPEG_SAMPLES-$(call REMUX, MP4 MOV) += fate-mov-mp4-frag-start-offset
+fate-mov-mp4-frag-start-offset: CMD = transcode mov $(TARGET_SAMPLES)/mov/aac-2048-priming.mov mp4 \
+    "-c copy -output_ts_offset 5 -t 0.3 -frag_duration 100000 -movflags +global_sidx" "-c copy"
 
 # Read fragmented files that end with an mfra box, by walking the fragments
 # (walk) and with the mfra as the fragment index (pts, dts): seek just before
@@ -1463,6 +1574,25 @@ fate-mov-aac-frag-gap: CMD = ffmpeg -stream_loop 1 -i $(TARGET_SAMPLES)/mov/aac-
     -frames:a 218 -bsf:a 'setts=ts=N*1024' -use_editlist 0 -movflags +delay_moov+frag_keyframe+skip_trailer -f mp4 - | \
     probe -v error -show_entries packet=dts,duration:packet_side_data=discard_padding -of csv=p=0 pipe:0 | tail -n 2
 
+# The gap is an empty edit, the sample before it keeps its duration.
+FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call ALLYES, AAC_DECODER SETTS_BSF MP4_MUXER MOV_DEMUXER FILE_PROTOCOL) += fate-mov-aac-gap
+fate-mov-aac-gap: CMD = run_with_temp \
+    "$(FFMPEG) -nostdin -v error -i $(TARGET_SAMPLES)/mov/aac-2048-priming.mov -map 0:a -c copy \
+    -frames:a 8 -bsf:a setts=ts=PTS+gt(N\\,3)*48000 -fflags +bitexact -f mp4 -y" \
+    "ffprobe$(PROGSSUF)$(EXESUF) -v error -show_entries packet=pts,duration -of csv=p=0" mp4
+
+# The gap starts a fragment, also while the second track has no data.
+FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call ALLYES, SETTS_BSF MP4_MUXER MOV_DEMUXER FILE_PROTOCOL PIPE_PROTOCOL) += fate-mov-aac-frag-gap-first
+fate-mov-aac-frag-gap-first: CMD = ffmpeg -i $(TARGET_SAMPLES)/mov/aac-2048-priming.mov -map 0:a -map 0:a -c copy \
+    -frames:a 6 -bsf:a:0 "setts=ts=PTS+gt(N\\,3)*48000" -bsf:a:1 setts=ts=PTS+96000 -movflags +delay_moov+frag_keyframe -f mp4 - | \
+    probe -v error -select_streams 0 -show_entries packet=pts,duration -of csv=p=0 pipe:0
+
+# A gap in the first moov starts a fragment too.
+FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call ALLYES, SETTS_BSF MP4_MUXER MOV_DEMUXER FILE_PROTOCOL PIPE_PROTOCOL) += fate-mov-aac-frag-gap-moov
+fate-mov-aac-frag-gap-moov: CMD = ffmpeg -i $(TARGET_SAMPLES)/mov/aac-2048-priming.mov -map 0:a -c copy \
+    -frames:a 9 -bsf:a "setts=ts=PTS+gt(N\\,3)*48000" -frag_duration 1200000 -f mp4 - | \
+    probe -v error -show_entries packet=pts,duration -of csv=p=0 pipe:0
+
 # The second fragment starts at the retained end of the first AAC packet.
 tests/data/mov-aac-frag-contiguous-trim.mp4: TAG = GEN
 tests/data/mov-aac-frag-contiguous-trim.mp4: ffmpeg$(PROGSSUF)$(EXESUF) | tests/data
@@ -1492,13 +1622,31 @@ fate-mov-aac-hybrid-contiguous-trim: CMD = run_with_temp \
     "$(FFMPEG) -nostdin -v error -i $(TARGET_PATH)/tests/data/mov-aac-frag-contiguous-trim.mp4 -map 0:a -c:a copy -movflags +frag_every_frame -f mp4 -y" \
     "ffprobe$(PROGSSUF)$(EXESUF) -v error -select_streams a -show_entries frame=pts,nb_samples -of csv=p=0" mp4
 
+FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call ALLYES, AAC_DECODER SETTS_BSF MP4_MUXER MOV_MUXER MOV_DEMUXER FILE_PROTOCOL PIPE_PROTOCOL) += fate-mov-aac-quicktime-contiguous-trim
+fate-mov-aac-quicktime-contiguous-trim: tests/data/mov-aac-frag-contiguous-trim.mp4
+fate-mov-aac-quicktime-contiguous-trim: REF = $(SRC_PATH)/tests/ref/fate/mov-aac-frag-contiguous-trim
+fate-mov-aac-quicktime-contiguous-trim: CMD = run_with_temp \
+    "$(FFMPEG) -nostdin -v error -i $(TARGET_PATH)/$(filter %.mp4,$^) -map 0:a -c:a copy -use_editlist 1 -movflags +frag_every_frame -f mov -y" \
+    "ffprobe$(PROGSSUF)$(EXESUF) -v error -select_streams a -show_entries frame=pts,nb_samples -of csv=p=0" mov
+
+# Add an edit before the only one of a fragmented file from the MP4 muxer, for
+# tests that then write two edits at offset 264: grow the four boxes around it.
+MOV_ADD_EDIT = for o in 24 140 240 248; do \
+        set -- $$(od -An -v -tu1 -j $$o -N 4 $(1)) && s=$$(( ($$1 * 256 + $$2) * 65536 + $$3 * 256 + $$4 + 12 )) && \
+        printf "$$(printf '\\%03o\\%03o\\%03o\\%03o' $$((s >> 24)) $$((s >> 16 & 255)) $$((s >> 8 & 255)) $$((s & 255)))" | \
+            dd of=$(1) bs=1 seek=$$o conv=notrunc 2>/dev/null || exit 1; \
+    done && \
+    { dd if=$(1) bs=1 count=260 2>/dev/null; printf '\000\000\000\002\000\000\000\000\000\000\000\000\000\001\000\000'; \
+      dd if=$(1) bs=1 skip=264 2>/dev/null; } > $(1).tmp && mv $(1).tmp $(1)
+
 # Cut 100 samples out of the middle of one AAC packet. Compare the entire
 # decode across a free box between the shared packet and its preroll.
 tests/data/mov-aac-forward-cut.mp4: TAG = GEN
 tests/data/mov-aac-forward-cut.mp4: ffmpeg$(PROGSSUF)$(EXESUF) | tests/data
 	$(M)$(TARGET_EXEC) $(TARGET_PATH)/$< -nostdin -v error -bitexact -filter_complex sine=r=48000:d=4.032 \
-	    -c:a aac -b:a 300k -output_ts_offset 0.1 -movie_timescale 48000 -use_editlist 1 \
+	    -c:a aac -b:a 300k -movie_timescale 48000 -use_editlist 1 \
 	    -movflags +delay_moov+frag_every_frame+default_base_moof+skip_trailer -y $(TARGET_PATH)/$@
+	$(M)$(call MOV_ADD_EDIT,$@)
 	$(M)printf '\000\002\060\144\000\000\000\000\000\001\000\000\000\000\307\070\000\002\060\310' | \
 	    dd of=$@ bs=1 seek=264 conv=notrunc 2>/dev/null
 
@@ -1554,13 +1702,17 @@ fate-mov-sidx-open-duration: CMD = run_with_temp \
 # backward seek inserts an earlier fragment, the next seek must use its new index.
 FATE_MOV_FFMPEG_FFPROBE-$(call ALLYES, SINE_FILTER ARESAMPLE_FILTER AAC_ENCODER \
                                       MP4_MUXER MOV_DEMUXER FILE_PROTOCOL) += fate-mov-aac-frag-sparse-seek
-fate-mov-aac-frag-sparse-seek: CMD = run_with_patched_temp \
-  "$(FFMPEG) -nostdin -v error -filter_complex sine=r=48000:d=8 -c:a aac \
-  -output_ts_offset 0.1 -movie_timescale 48000 -movflags +delay_moov+frag_every_frame+default_base_moof+global_sidx+skip_trailer \
-  -use_editlist 1 -flags +bitexact -fflags +bitexact -f mp4 -y" \
-  "ffprobe$(PROGSSUF)$(EXESUF) -v error -nofind_stream_info -read_intervals 0%+\#1,5%+\#1,0.2%+\#1,1%+\#1 -show_entries packet=pts -of csv=p=0" \
-  mp4 264 "\\000\\001\\167\\377\\000\\000\\000\\000" 276 "\\000\\004\\150\\000\\000\\001\\170\\000" \
-  756 "\\000\\000\\000\\000\\000\\000\\000\\000" 1896 "\\000\\000\\003\\377"
+tests/data/mov-aac-frag-sparse.mp4: TAG = GEN
+tests/data/mov-aac-frag-sparse.mp4: ffmpeg$(PROGSSUF)$(EXESUF) | tests/data
+	$(M)$(TARGET_EXEC) $(TARGET_PATH)/$< -nostdin -v error -filter_complex sine=r=48000:d=8 -c:a aac \
+	    -movie_timescale 48000 -movflags +delay_moov+frag_every_frame+default_base_moof+global_sidx+skip_trailer \
+	    -use_editlist 1 -flags +bitexact -fflags +bitexact -y $(TARGET_PATH)/$@ && $(call MOV_ADD_EDIT,$@) && \
+	    printf '\000\001\167\377\000\000\000\000\000\001\000\000\000\004\150\000\000\001\170\000' | dd of=$@ bs=1 seek=264 conv=notrunc 2>/dev/null && \
+	    printf '\000\000\004\000' | dd of=$@ bs=1 seek=806 conv=notrunc 2>/dev/null && \
+	    printf '\000\000\003\377' | dd of=$@ bs=1 seek=1922 conv=notrunc 2>/dev/null
+fate-mov-aac-frag-sparse-seek: tests/data/mov-aac-frag-sparse.mp4
+fate-mov-aac-frag-sparse-seek: CMD = run ffprobe$(PROGSSUF)$(EXESUF) -v error -nofind_stream_info -read_intervals 0%+\#1,5%+\#1,0.2%+\#1,1%+\#1 \
+  -show_entries packet=pts -of csv=p=0 $(TARGET_PATH)/$(filter %.mp4,$^)
 
 # Replace the generated edits at a fixed offset.
 MOV_VIDEO_EDITS = $(addprefix tests/data/mov-video-,forward-gap.mp4 later-key.mp4 reordered-gap.mp4 p-edit.mp4 pyramid-cut.mp4 pyramid-key.mp4)
@@ -1583,9 +1735,9 @@ tests/data/mov-video-pyramid-cut.mp4: EDIT_BYTES = \000\000\000\170\000\000\000\
 tests/data/mov-video-pyramid-key.mp4: EDIT_BYTES = \000\000\002\060\000\000\000\120\000\001\000\000\000\000\013\270\000\000\004\070
 $(MOV_VIDEO_EDITS): TAG = GEN
 $(MOV_VIDEO_EDITS): ffmpeg$(PROGSSUF)$(EXESUF) | tests/data
-	$(M)$(TARGET_EXEC) $(TARGET_PATH)/$< -nostdin -v error $(EDIT_INPUT) -output_ts_offset 1.481 -movie_timescale 1000 -video_track_timescale 1000 \
+	$(M)$(TARGET_EXEC) $(TARGET_PATH)/$< -nostdin -v error $(EDIT_INPUT) -movie_timescale 1000 -video_track_timescale 1000 \
 	    -movflags +delay_moov+default_base_moof+frag_every_frame+skip_trailer -use_editlist 1 \
-	    -flags +bitexact -fflags +bitexact -y $(TARGET_PATH)/$@ && \
+	    -flags +bitexact -fflags +bitexact -y $(TARGET_PATH)/$@ && $(call MOV_ADD_EDIT,$@) && \
 	    printf '$(EDIT_BYTES)' | dd of=$@ bs=1 seek=264 conv=notrunc 2>/dev/null
 
 FATE_MOV_FFMPEG_FFPROBE-$(call ALLYES, TESTSRC2_FILTER MPEG4_ENCODER MPEG4_DECODER MP4_MUXER MOV_DEMUXER FILE_PROTOCOL PIPE_PROTOCOL) += fate-mov-video-forward-gap-pipe fate-mov-video-later-key-pipe
@@ -1782,14 +1934,22 @@ fate-mov-adpcm-ima-qt-frag-trim: tests/data/mov-adpcm_ima_qt-trim.mov
 fate-mov-adpcm-ima-qt-frag-trim: CMD = transcode mov $(TARGET_PATH)/tests/data/mov-adpcm_ima_qt-trim.mov mov \
   "-c:a copy -movflags +frag_keyframe+empty_moov -use_editlist 1" "-c copy" "-show_entries stream=duration_ts"
 
-FATE_MOV_FFMPEG_FFPROBE-$(call ALLYES, SINE_FILTER PCM_S16LE_ENCODER MOV_MUXER MOV_DEMUXER FILE_PROTOCOL) += fate-mov-pcm-empty-edit-duration
+FATE_MOV_FFMPEG_FFPROBE-$(call ALLYES, SINE_FILTER ASPLIT_FILTER PCM_S16LE_ENCODER SETTS_BSF MOV_MUXER MOV_DEMUXER FILE_PROTOCOL) += fate-mov-pcm-empty-edit-duration
 fate-mov-pcm-empty-edit-duration: CMD = run_with_temp \
-  "$(FFMPEG) -nostdin -v error -filter_complex sine=r=44100:samples_per_frame=1000 -frames:a 1 -c:a pcm_s16le -output_ts_offset 0.01 -movie_timescale 44100 -y" \
-  "ffprobe$(PROGSSUF)$(EXESUF) -v error -show_entries packet=pts,duration -of csv=p=0" mov
+  "$(FFMPEG) -nostdin -v error -filter_complex sine=r=44100:samples_per_frame=1000,asplit -frames:a 1 -c:a pcm_s16le -bsf:a:1 setts=ts=TS+441 -movie_timescale 44100 -y" \
+  "ffprobe$(PROGSSUF)$(EXESUF) -v error -select_streams a:1 -show_entries packet=pts,duration -of csv=p=0" mov
 fate-mov-pcm-empty-edit-duration: CMP = oneline
 fate-mov-pcm-empty-edit-duration: REF = 441,1000
 
-# The 882-sample trim cannot be represented exactly on a 1024 Hz movie clock.
+# A late start in fragments is in tfdt, not in an empty edit.
+FATE_MOV_FFMPEG_FFPROBE-$(call ALLYES, SINE_FILTER PCM_S16LE_ENCODER MOV_MUXER MOV_DEMUXER FILE_PROTOCOL) += fate-mov-frag-late-start
+fate-mov-frag-late-start: CMD = run_with_temp \
+  "$(FFMPEG) -nostdin -v error -filter_complex sine=r=44100:samples_per_frame=1000 -frames:a 1 -c:a pcm_s16le -output_ts_offset 1 -use_editlist 1 -movflags +frag_keyframe+delay_moov -y" \
+  "ffprobe$(PROGSSUF)$(EXESUF) -v error -ignore_editlist 1 -show_entries packet=pts -of csv=p=0" mov
+fate-mov-frag-late-start: CMP = oneline
+fate-mov-frag-late-start: REF = 44100
+
+# The 882-sample trim is rounded down on a coarser 1024 Hz movie clock.
 FATE_MOV_FFMPEG_FFPROBE-$(call REMUX, MOV, WAV_DEMUXER PCM_S16LE_DECODER ADPCM_IMA_QT_ENCODER ARESAMPLE_FILTER) += fate-mov-adpcm-ima-qt-flat-trim
 fate-mov-adpcm-ima-qt-flat-trim: tests/data/mov-adpcm_ima_qt-trim.mov
 fate-mov-adpcm-ima-qt-flat-trim: CMD = transcode mov $(TARGET_PATH)/tests/data/mov-adpcm_ima_qt-trim.mov mov \

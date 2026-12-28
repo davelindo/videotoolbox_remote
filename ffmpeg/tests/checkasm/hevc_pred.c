@@ -33,10 +33,11 @@ static const uint32_t pixel_mask[3] = { 0xffffffff, 0x01ff01ff, 0x03ff03ff };
     do {                                           \
         uint32_t mask = pixel_mask[bit_depth - 8]; \
         for (int i = -4; i < PRED_SIZE; i += 4) {  \
-            uint32_t r = rnd() & mask;             \
-            AV_WN32A(top + i, r);                  \
-            AV_WN32A(left + i, r);                 \
+            AV_WN32A(top  + i, rnd() & mask);      \
+            AV_WN32A(left + i, rnd() & mask);      \
         }                                          \
+        /* the corner sample is shared */           \
+        AV_COPY32(top - 4, left - 4);              \
     } while (0)
 
 static void check_pred_dc(HEVCPredContext *h,
@@ -63,8 +64,8 @@ static void check_pred_dc(HEVCPredContext *h,
             randomize_ref_buffers();
             CLEAR_PIXEL_RECT(buf0);
             CLEAR_PIXEL_RECT(buf1);
-            call_ref(buf0, top, left, buf0_stride, log2_size, 0);
-            call_new(buf1, top, left, buf1_stride, log2_size, 0);
+            call_ref(buf0, top, left, buf0_stride / SIZEOF_PIXEL, log2_size, 0);
+            call_new(buf1, top, left, buf1_stride / SIZEOF_PIXEL, log2_size, 0);
             checkasm_check_pixel_padded(buf0, buf0_stride,
                                         buf1, buf1_stride,
                                         size, size, "dst");
@@ -73,13 +74,13 @@ static void check_pred_dc(HEVCPredContext *h,
             randomize_ref_buffers();
             CLEAR_PIXEL_RECT(buf0);
             CLEAR_PIXEL_RECT(buf1);
-            call_ref(buf0, top, left, buf0_stride, log2_size, 1);
-            call_new(buf1, top, left, buf1_stride, log2_size, 1);
+            call_ref(buf0, top, left, buf0_stride / SIZEOF_PIXEL, log2_size, 1);
+            call_new(buf1, top, left, buf1_stride / SIZEOF_PIXEL, log2_size, 1);
             checkasm_check_pixel_padded(buf0, buf0_stride,
                                         buf1, buf1_stride,
                                         size, size, "dst");
 
-            bench_new(buf1, top, left, buf1_stride, log2_size, 0);
+            bench_new(buf1, top, left, buf1_stride / SIZEOF_PIXEL, log2_size, 0);
         }
     }
 }
@@ -106,13 +107,13 @@ static void check_pred_planar(HEVCPredContext *h,
             randomize_ref_buffers();
             CLEAR_PIXEL_RECT(buf0);
             CLEAR_PIXEL_RECT(buf1);
-            call_ref(buf0, top, left, buf0_stride);
-            call_new(buf1, top, left, buf1_stride);
+            call_ref(buf0, top, left, buf0_stride / SIZEOF_PIXEL);
+            call_new(buf1, top, left, buf1_stride / SIZEOF_PIXEL);
             checkasm_check_pixel_padded(buf0, buf0_stride,
                                         buf1, buf1_stride,
                                         size, size, "dst");
 
-            bench_new(buf1, top, left, buf1_stride);
+            bench_new(buf1, top, left, buf1_stride / SIZEOF_PIXEL);
         }
     }
 }
@@ -171,8 +172,8 @@ static void check_pred_angular(HEVCPredContext *h,
                 randomize_ref_buffers();
                 CLEAR_PIXEL_RECT(buf0);
                 CLEAR_PIXEL_RECT(buf1);
-                call_ref(buf0, top, left, buf0_stride, 0, mode);
-                call_new(buf1, top, left, buf1_stride, 0, mode);
+                call_ref(buf0, top, left, buf0_stride / SIZEOF_PIXEL, 0, mode);
+                call_new(buf1, top, left, buf1_stride / SIZEOF_PIXEL, 0, mode);
                 checkasm_check_pixel_padded(buf0, buf0_stride,
                                             buf1, buf1_stride,
                                             size, size, "dst");
@@ -183,14 +184,14 @@ static void check_pred_angular(HEVCPredContext *h,
                     randomize_ref_buffers();
                     CLEAR_PIXEL_RECT(buf0);
                     CLEAR_PIXEL_RECT(buf1);
-                    call_ref(buf0, top, left, buf0_stride, 1, mode);
-                    call_new(buf1, top, left, buf1_stride, 1, mode);
+                    call_ref(buf0, top, left, buf0_stride / SIZEOF_PIXEL, 1, mode);
+                    call_new(buf1, top, left, buf1_stride / SIZEOF_PIXEL, 1, mode);
                     checkasm_check_pixel_padded(buf0, buf0_stride,
                                                 buf1, buf1_stride,
                                                 size, size, "dst");
                 }
 
-                bench_new(buf1, top, left, buf1_stride, 0, mode);
+                bench_new(buf1, top, left, buf1_stride / SIZEOF_PIXEL, 0, mode);
             }
         }
     }
