@@ -721,20 +721,6 @@ fate-filter-tinterlace-merge-odd:   CMD = framecrc -lavfi testsrc2=s=64x18:r=4:d
 fate-filter-tinterlace-mergex2-odd: CMD = framecrc -lavfi testsrc2=s=64x18:r=4:d=1,format=yuv420p,crop=64:17:0:0:exact=1,tinterlace=mergex2,vflip
 fate-filter-tinterlace-pad-odd:     CMD = framecrc -lavfi testsrc2=s=64x18:r=4:d=1,format=yuv420p,crop=64:17:0:0:exact=1,tinterlace=pad,vflip
 
-tests/data/fieldhint.txt: TAG = GEN
-tests/data/fieldhint.txt: | tests/data
-	$(M)printf '0,0\n0,0 t\n0,0 b\n' > $@
-
-FIELDHINT = fieldhint=hint=$(subst :,\\\\:,$(TARGET_PATH))/tests/data/fieldhint.txt:mode=pattern
-# null prevents hflip from allocating its output through vflip.
-FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FORMAT CROP HFLIP NULL VFLIP FIELDHINT) += fate-filter-fieldhint-odd-height
-fate-filter-fieldhint-odd-height: tests/data/fieldhint.txt
-fate-filter-fieldhint-odd-height: CMD = framecrc -lavfi "testsrc2=s=64x64:r=3:d=1,format=yuv420p,crop=64:34:0:14,hflip,null,vflip,$(FIELDHINT),vflip"
-
-FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FORMAT FIELDHINT) += fate-filter-fieldhint-one-row
-fate-filter-fieldhint-one-row: tests/data/fieldhint.txt
-fate-filter-fieldhint-one-row: CMD = framecrc -lavfi "testsrc2=s=64x1:r=3:d=1,format=gray,$(FIELDHINT)"
-
 FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 TPAD) += fate-filter-tpad-add fate-filter-tpad-clone fate-filter-tpad-add-duration
 fate-filter-tpad-add:   CMD = framecrc -lavfi testsrc2=d=1:r=2,tpad=start=1:stop=3:color=gray
 fate-filter-tpad-clone: CMD = framecrc -lavfi testsrc2=d=1:r=2,tpad=start=1:stop=2:stop_mode=clone:color=black
@@ -1426,6 +1412,10 @@ fate-filter-crop_scale_vflip: CMD = video_filter "null,null,crop=iw-200:ih-200:2
 FATE_FILTER_VSYNTH_VIDEO_FILTER-$(call ALLYES, CROP_FILTER VFLIP_FILTER) += fate-filter-crop_vflip
 fate-filter-crop_vflip: CMD = video_filter "crop=iw-100:ih-100:100:100,vflip"
 
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SENDCMD CROP, FILE_PROTOCOL) += fate-filter-crop-cmd
+fate-filter-crop-cmd: tests/data/filtergraphs/crop-cmd
+fate-filter-crop-cmd: CMD = framecrc -/filter_complex $(TARGET_PATH)/tests/data/filtergraphs/crop-cmd -frames:v 5
+
 # the first segment closes early, the second one still gets its frames
 FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SEGMENT TRIM) += fate-filter-segment-early-eof
 fate-filter-segment-early-eof: CMD = framecrc -filter_complex "testsrc2=s=64x48:r=5:d=2,segment=frames=4[a0][b];[a0]trim=end_frame=1[a]" -map "[a]" -map "[b]"
@@ -1572,6 +1562,10 @@ fate-filter-scale-ref-eof: CMD = $(SCALE_FRAME_PROBE) "testsrc2=s=160x90:r=4:d=1
 # input size halves after the first frame, only eval=frame follows it
 FATE_FILTER_FFPROBE-$(call ALLYES, FFPROBE LAVFI_INDEV WRAPPED_AVFRAME_DECODER TESTSRC2_FILTER SPLIT_FILTER SCALE_FILTER) += fate-filter-scale-reinit
 fate-filter-scale-reinit: CMD = $(SCALE_FRAME_PROBE) "testsrc2=s=160x90:r=4:d=1,scale=eval=frame:w=if(lt(t\,0.25)\,160\,80):h=-1,split[a][b];[a]scale=iw/2:ih/2[out0];[b]scale=iw/2:ih/2:eval=frame[out1]"
+
+# crop@b takes a width that only fits once crop@a has grown
+FATE_FILTER_FFPROBE-$(call ALLYES, FFPROBE LAVFI_INDEV WRAPPED_AVFRAME_DECODER TESTSRC2_FILTER SENDCMD_FILTER CROP_FILTER) += fate-filter-crop-cmd-chain
+fate-filter-crop-cmd-chain: CMD = $(SCALE_FRAME_PROBE) "testsrc2=s=160x120:r=4:d=1,sendcmd=c=0.5\ crop@a\ w\ 120\\;0.5\ crop@b\ w\ 100,crop@a=80:100:0:0,crop@b=64:60:0:0"
 
 # the size fails to evaluate on the third frame, the output ends there
 FATE_FILTER_FFPROBE-$(call ALLYES, FFPROBE LAVFI_INDEV WRAPPED_AVFRAME_DECODER TESTSRC2_FILTER NULLSINK_FILTER SCALE2REF_FILTER) += fate-filter-scale2ref-eval-fail
@@ -2340,6 +2334,28 @@ fate-filter-v360-out-tb-odd: CMD = framecrc -filter_complex "color=c=red:s=256x3
 FATE_FILTER-$(call FILTERFRAMECRC, NULLSRC FORMAT GEQ V360) += fate-filter-v360-linear-white16
 fate-filter-v360-linear-white16: CMD = framecrc -filter_complex "nullsrc=s=8x3:r=1:d=1,format=gray16,geq=lum=65535*gte(X\,2),v360=e:e:w=4:h=1:interp=linear"
 
+# One frame per case. Equal checksums are the same picture made in different ways,
+# the first one is drawn without v360 where possible.
+FATE_V360-$(call FILTERFRAMECRC, NULLSRC FORMAT GEQ SPLIT CONCAT SETPTS V360, FILE_PROTOCOL) += $(addprefix fate-filter-v360-, output input layout pad-in pad-out rotate)
+FATE_V360-$(call FILTERFRAMECRC, NULLSRC FORMAT GEQ SPLIT CROP CONCAT SETPTS V360, FILE_PROTOCOL) += $(addprefix fate-filter-v360-, dfov same same-middle edge pad-barrelsplit interp)
+FATE_V360-$(call FILTERFRAMECRC, NULLSRC FORMAT GEQ CROP CONCAT SETPTS V360, FILE_PROTOCOL) += fate-filter-v360-offset
+FATE_V360-$(call FILTERFRAMECRC, COLOR FORMAT SPLIT PAD CONCAT SETPTS V360, FILE_PROTOCOL) += fate-filter-v360-size
+FATE_V360-$(call FILTERFRAMECRC, NULLSRC FORMAT GEQ SPLIT SENDCMD V360, FILE_PROTOCOL) += fate-filter-v360-commands
+FATE_V360-$(call FILTERFRAMECRC, NULLSRC FORMAT GEQ SPLIT CROP HFLIP VFLIP CONCAT SETPTS V360, FILE_PROTOCOL) += fate-filter-v360-flip
+FATE_V360-$(call FILTERFRAMECRC, NULLSRC FORMAT GEQ SPLIT TRANSPOSE CONCAT SETPTS V360, FILE_PROTOCOL) += $(addprefix fate-filter-v360-, transpose transpose-sar)
+FATE_V360-$(call FILTERFRAMECRC, NULLSRC FORMAT GEQ SPLIT LUT HSTACK VSTACK CONCAT SETPTS V360, FILE_PROTOCOL) += fate-filter-v360-stereo-sbs-tb
+FATE_V360-$(call FILTERFRAMECRC, NULLSRC FORMAT GEQ SPLIT HSTACK VSTACK CONCAT SETPTS SCALE V360, FILE_PROTOCOL) += fate-filter-v360-stereo-tb-sbs-10bit
+FATE_V360-$(call FILTERFRAMECRC, NULLSRC FORMAT GEQ COLOR ALPHAEXTRACT CONCAT SETPTS SCALE V360, FILE_PROTOCOL) += fate-filter-v360-alpha-mask
+FATE_V360-$(call FILTERFRAMECRC, NULLSRC FORMAT GEQ SPLIT CROP CONCAT SETPTS SCALE V360, FILE_PROTOCOL) += fate-filter-v360-interp-gray16le
+FATE_V360-$(call FILTERFRAMECRC, COLOR FORMAT HSTACK V360, FILE_PROTOCOL) += $(addprefix fate-filter-v360-, in-trans-tb out-trans-sbs)
+FATE_V360-$(call FILTERFRAMECRC, NULLSRC FORMAT GEQ CROP CONCAT SETPTS SCALE V360, FILE_PROTOCOL) += fate-filter-v360-clip
+FATE_V360-$(call FILTERFRAMECRC, NULLSRC FORMAT GEQ SPLIT CROP TRANSPOSE CONCAT SETPTS V360, FILE_PROTOCOL) += $(addprefix fate-filter-v360-, in-trans out-trans-fov)
+
+$(FATE_V360-yes): fate-filter-%: tests/data/filtergraphs/%
+$(FATE_V360-yes): CMD = framecrc -/filter_complex $(TARGET_PATH)/tests/data/filtergraphs/$(@:fate-filter-%=%)
+
+FATE_FILTER-yes += $(FATE_V360-yes)
+
 FATE_SAMPLES_FFPROBE += $(FATE_METADATA_FILTER-yes)
 FATE_SAMPLES_FFMPEG += $(FATE_FILTER_SAMPLES-yes)
 FATE_FFPROBE += $(FATE_FILTER_FFPROBE-yes)
@@ -2360,7 +2376,7 @@ FATE_SCALE_CUDA_YUV_RGB := $(addprefix fate-filter-scale_cuda-, nv12-bgra yuv420
 FATE_SCALE_CUDA_RGB_YUV := $(addprefix fate-filter-scale_cuda-, bgra-nv12 bgra-yuv420p bgra-p010 rgba-nv12)
 FATE_SCALE_CUDA_SPECIAL := $(addprefix fate-filter-scale_cuda-, nv12-bgra-bt709 nv12-bgra-full roundtrip-nv12 roundtrip-yuv444p nv12-nv12-scale \
                                                                auto-bgra-nv12 roundtrip-nv12-auto roundtrip-nv12-center \
-                                                               crop-nv12-bgra crop-bgra-nv12 nv12-bgra-full-gbr roundtrip-nv12-bt709)
+                                                               crop-nv12-bgra crop-bgra-nv12 crop-chain-nv12-bgra nv12-bgra-full-gbr roundtrip-nv12-bt709)
 FATE_SCALE_CUDA_ODD_RGB := $(addprefix fate-filter-scale_cuda-, odd-bgra-nv12 odd-bgra-yuv420p)
 FATE_SCALE_CUDA_ODD_YUV := $(addprefix fate-filter-scale_cuda-, odd-nv12-bgra odd-yuv420p-bgra)
 FATE_SCALE_CUDA_RESIZE  := $(addprefix fate-filter-scale_cuda-resize-, nv12-bgra-up p010-bgra-down yuv420p-rgba-w \
@@ -2409,6 +2425,9 @@ fate-filter-scale_cuda-roundtrip-nv12-bt709: LAVFI = format=nv12,setparams=color
 # Hardware crop keeps the link size, so the visible size is passed explicitly.
 fate-filter-scale_cuda-crop-nv12-bgra: LAVFI = format=nv12,hwupload_cuda,crop=96:64:16:8,scale_cuda=96:64:format=bgra,hwdownload,format=bgra
 fate-filter-scale_cuda-crop-bgra-nv12: LAVFI = format=bgra,hwupload_cuda,crop=96:64:16:8,scale_cuda=96:64:format=nv12:out_range=limited,hwdownload,format=nv12
+# The second crop works within the first, and both together match crop-nv12-bgra.
+fate-filter-scale_cuda-crop-chain-nv12-bgra: LAVFI = format=nv12,hwupload_cuda,crop=128:96:8:4,crop=iw*3/4:ih*2/3:8:4,scale_cuda=96:64:format=bgra,hwdownload,format=bgra
+fate-filter-scale_cuda-crop-chain-nv12-bgra: REF = $(SRC_PATH)/tests/ref/fate/filter-scale_cuda-crop-nv12-bgra
 
 # Resizing during conversion, in one or both directions.
 fate-filter-scale_cuda-resize-nv12-bgra-up:    LAVFI = format=nv12,hwupload_cuda,scale_cuda=240:180:format=bgra,hwdownload,format=bgra

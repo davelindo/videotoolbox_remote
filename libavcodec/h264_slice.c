@@ -128,10 +128,10 @@ static void release_unused_pictures(H264Context *h, int remove_current)
     }
 }
 
-static int alloc_scratch_buffers(H264SliceContext *sl, int linesize)
+static int alloc_scratch_buffers(H264SliceContext *sl, ptrdiff_t linesize)
 {
     const H264Context *h = sl->h264;
-    int alloc_size = FFALIGN(FFABS(linesize) + 32, 32);
+    size_t alloc_size = FFALIGN(FFABS(linesize) + 32, 32);
 
     av_fast_malloc(&sl->bipred_scratchpad, &sl->bipred_scratchpad_allocated, 16 * 6 * alloc_size);
     // edge emu needs blocksize + filter length - 1
@@ -619,7 +619,7 @@ static int h264_frame_start(H264Context *h, const H264Picture *prev)
 static av_always_inline void backup_mb_border(const H264Context *h, H264SliceContext *sl,
                                               const uint8_t *src_y,
                                               const uint8_t *src_cb, const uint8_t *src_cr,
-                                              int linesize, int uvlinesize,
+                                              ptrdiff_t linesize, ptrdiff_t uvlinesize,
                                               int simple)
 {
     uint8_t *top_border;
@@ -1488,6 +1488,7 @@ static int h264_field_start(H264Context *h, const H264SliceContext *sl,
     const SPS *sps;
 
     int last_pic_structure, last_pic_droppable, ret;
+    int had_prev_frame_num;
 
     ret = h264_init_ps(h, sl, first_slice);
     if (ret < 0)
@@ -1516,6 +1517,10 @@ static int h264_field_start(H264Context *h, const H264SliceContext *sl,
     else if (h->picture_intra_only)
         h->poc_offset = 0;
 
+    /* prev_frame_num is -1 when no picture was decoded since init or a
+     * flush; there is no previous FrameNumOffset to carry then. */
+    had_prev_frame_num = h->poc.prev_frame_num >= 0;
+
     /* Shorten frame num gaps so we don't have to allocate reference
      * frames just to throw them away */
     if (h->poc.frame_num != h->poc.prev_frame_num) {
@@ -1526,6 +1531,11 @@ static int h264_field_start(H264Context *h, const H264SliceContext *sl,
             unwrap_prev_frame_num -= max_frame_num;
 
         if ((h->poc.frame_num - unwrap_prev_frame_num) > sps->ref_frame_count) {
+            /* Carry the wrap here if frame_num 0 lies in the skipped prefix;
+             * otherwise the inference loop or ff_h264_init_poc() handles it. */
+            if (had_prev_frame_num && unwrap_prev_frame_num < 0 &&
+                h->poc.frame_num - sps->ref_frame_count - 1 >= 0)
+                h->poc.prev_frame_num_offset += max_frame_num;
             unwrap_prev_frame_num = (h->poc.frame_num - sps->ref_frame_count) - 1;
             if (unwrap_prev_frame_num < 0)
                 unwrap_prev_frame_num += max_frame_num;
@@ -1624,6 +1634,10 @@ static int h264_field_start(H264Context *h, const H264SliceContext *sl,
 
         h->poc.prev_frame_num++;
         h->poc.prev_frame_num        %= 1 << sps->log2_max_frame_num;
+        /* A missing frame with frame_num 0 starts a new FrameNumOffset for the
+         * pictures after it, as a received one would (8.2.1). */
+        if (had_prev_frame_num && !h->poc.prev_frame_num)
+            h->poc.prev_frame_num_offset += 1 << sps->log2_max_frame_num;
         h->cur_pic_ptr->frame_num = h->poc.prev_frame_num;
         h->cur_pic_ptr->invalid_gap = !sps->gaps_in_frame_num_allowed_flag;
         ff_thread_report_progress(&h->cur_pic_ptr->tf, INT_MAX, 0);
@@ -2619,7 +2633,8 @@ static int fill_filter_caches(const H264Context *h, H264SliceContext *sl, int mb
 static void loop_filter(const H264Context *h, H264SliceContext *sl, int start_x, int end_x)
 {
     uint8_t *dest_y, *dest_cb, *dest_cr;
-    int linesize, uvlinesize, mb_x, mb_y;
+    ptrdiff_t linesize, uvlinesize;
+    int mb_x, mb_y;
     const int end_mb_y       = sl->mb_y + FRAME_MBAFF(h);
     const int old_slice_type = sl->slice_type;
     const int pixel_shift    = h->pixel_shift;
