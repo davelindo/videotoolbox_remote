@@ -102,6 +102,19 @@ fate-mov-aac-probe-free-channels: CMD = \
 
 FATE_MOV_FASTSTART = fate-mov-faststart-4gb-overflow \
 
+# Read a later fragment before inserting the earlier fragment's sample index,
+# then seek back across both. All timestamps and sample durations are valid.
+FATE_MOV_FFMPEG_FFPROBE-$(call ALLYES, COLOR_FILTER SETPTS_FILTER MPEG4_ENCODER \
+                                      MP4_MUXER MOV_DEMUXER FILE_PROTOCOL) += fate-mov-frag-index-seek
+fate-mov-frag-index-seek: CMD = run_with_temp \
+    "$(FFMPEG) -nostdin -v error -filter_complex color=c=black:s=2x2:r=1,setpts=N*N \
+    -frames:v 15 -fps_mode vfr -c:v mpeg4 -g 5 -bf 0 -q:v 2 -threads 1 \
+    -flags +bitexact -fflags +bitexact \
+    -movflags empty_moov+frag_keyframe+default_base_moof+global_sidx -f mp4 -y" \
+    "ffprobe$(PROGSSUF)$(EXESUF) -v error -select_streams v \
+    -read_intervals 110%+\#1,30%+\#3,0%+\#15 \
+    -show_entries packet=pts,dts,duration,size,pos -of compact" mp4
+
 FATE_SAMPLES_FFMPEG += $(FATE_MOV-yes) $(FATE_MOV_REMUX-yes)
 FATE_SAMPLES_FFPROBE += $(FATE_MOV_FFPROBE-yes)
 FATE_SAMPLES_FASTSTART += $(FATE_MOV_FASTSTART)
@@ -191,6 +204,36 @@ fate-mov-neg-firstpts-discard-frames: CMD = framemd5 -flags +bitexact -i $(TARGE
 fate-mov-stream-shorter-than-movie: CMD = framemd5 -flags +bitexact -i $(TARGET_SAMPLES)/mov/mov_stream_shorter_than_movie.mov -vf fps=fps=24 -an
 
 fate-mov-aac-2048-priming: CMD = run ffprobe$(PROGSSUF)$(EXESUF) -show_packets -print_format compact $(TARGET_SAMPLES)/mov/aac-2048-priming.mov
+
+# stts leaves the 43 padding samples out of the last packet, or splits them with
+# the packet before it. The disc subtitle makes room for one or two iTunSMPB atoms.
+MOV_AAC_ITUNSMPB = $(addprefix fate-mov-aac-itunsmpb-,short split timescale duplicate replace namespace)
+FATE_MOV_FFMPEG_FFPROBE-$(call ALLYES, ANULLSRC_FILTER ATRIM_FILTER ARESAMPLE_FILTER ASETPTS_FILTER AAC_ENCODER \
+                                      AAC_DECODER MP4_MUXER MOV_DEMUXER FILE_PROTOCOL) += $(MOV_AAC_ITUNSMPB)
+$(MOV_AAC_ITUNSMPB): SMPB_SAMPLES = 2005
+fate-mov-aac-itunsmpb-split: SMPB_SAMPLES = 2024
+fate-mov-aac-itunsmpb-split: SMPB_SHIFT = ,asetpts=PTS-19*N/1024
+$(addprefix fate-mov-aac-itunsmpb-,timescale duplicate namespace): SMPB_SAMPLES = 2048
+# Double the mdhd timescale, duration and stts delta, leaving the sample counts unchanged.
+fate-mov-aac-itunsmpb-timescale: SMPB_CLOCK = patch_bytes "$$tmp" $$((size - 574)) "\000\001\167\000\000\000\030\000" && \
+    patch_bytes "$$tmp" $$((size - 303)) "\000\000\010\000" &&
+fate-mov-aac-itunsmpb-timescale: SMPB_SHOW = :stream=time_base
+SMPB_ATOM = \000\000\000\164----\000\000\000\034mean\000\000\000\000com.apple.iTunes\000\000\000\024name\000\000\000\000iTunSMPB\000\000\000\074data\000\000\000\001\000\000\000\000 00000000
+SMPB_TAG = $(SMPB_ATOM) 00000400 0000002B 00000000000007D5
+fate-mov-aac-itunsmpb-duplicate: SMPB_DUP = $(SMPB_ATOM) 00000400 00000056 00000000000007AA
+fate-mov-aac-itunsmpb-replace: SMPB_SAMPLES = 1024
+fate-mov-aac-itunsmpb-replace: SMPB_TAG = $(SMPB_ATOM) 00000400 00000056 0000000000000000
+fate-mov-aac-itunsmpb-replace: SMPB_DUP = $(SMPB_ATOM) 00000000 0000002B 00000000000007D5
+fate-mov-aac-itunsmpb-namespace: SMPB_TAG = $(subst com.apple.iTunes,org.example.smpb,$(SMPB_ATOM)) 00000400 00000056 00000000000007AA
+fate-mov-aac-itunsmpb-namespace: SMPB_DUP = $(SMPB_ATOM) 00000400 0000002B 00000000000007D5
+$(MOV_AAC_ITUNSMPB): REF = $(SRC_PATH)/tests/ref/fate/mov-aac-itunsmpb
+fate-mov-aac-itunsmpb-replace fate-mov-aac-itunsmpb-timescale: REF = $(SRC_PATH)/tests/ref/fate/mov-$(@:fate-mov-%=%)
+$(MOV_AAC_ITUNSMPB): CMD = tmp="$$outfile.mp4" && cleanfiles="$$cleanfiles $$tmp" && \
+    ffmpeg -filter_complex anullsrc=r=48000:cl=mono,atrim=end_sample=$(SMPB_SAMPLES),aresample$(SMPB_SHIFT) \
+        -c:a aac -bitexact -use_editlist 0 -metadata disc_subtitle=$$(printf %0$(if $(SMPB_DUP),156,40)d 0) -y "$$(target_path "$$tmp")" && \
+    size=$$(wc -c < "$$tmp") && $(SMPB_CLOCK) \
+    patch_bytes "$$tmp" $$((size - $(if $(SMPB_DUP),232,116))) "$(SMPB_TAG)$(SMPB_DUP)" && \
+    probe -v error -show_entries frame=nb_samples:format_tags=iTunSMPB$(SMPB_SHOW) -of csv=p=0 "$$(target_path "$$tmp")"
 
 # The container's priming and the pre-roll a seek needs are different things.
 FATE_MOV_FFPROBE-$(call DEMDEC, MOV, AAC) += fate-mov-aac-2048-priming-preroll
@@ -716,6 +759,26 @@ fate-mov-aac-cbcs-zero-pattern: CMD = run_with_patched_temp \
   od -An -v -tx1 -j 1171 -N 12 "$$tmpfile" | xargs && \
   od -An -v -tx1 -j 1344 -N 14 "$$tmpfile" | xargs
 
+# Hide the second track's senc, saio and saiz boxes at offset 2633 in one free
+# box. Without a key its samples are still returned, with a key they are
+# skipped. Check the boxes on both sides so a changed layout cannot silently
+# bypass the test.
+FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call DEMMUX, MOV, MP4 CRC) += fate-mov-aac-cenc-missing-iv
+fate-mov-aac-cenc-missing-iv: CMD = run_with_patched_temp \
+  "ffmpeg$(PROGSSUF)$(EXESUF) -nostdin -v error -i $(TARGET_SAMPLES)/aac/al04_44.mp4 \
+  -map 0:a -map 0:a -map_metadata -1 -c:a copy -frames:a 3 -fflags +bitexact \
+  -encryption_scheme cenc-aes-ctr -encryption_key 00112233445566778899aabbccddeeff \
+  -encryption_kid 00112233445566778899aabbccddeeff \
+  -f mp4 -y" \
+  "ffprobe$(PROGSSUF)$(EXESUF) -v error -nofind_stream_info -show_packets \
+  -show_data_hash CRC32 -show_entries packet=stream_index,size,data_hash -of csv=p=0" mp4 \
+  2633 "\\0000\\0000\\0000\\0115free" && \
+  od -An -v -tx1 -j 2625 -N 16 "$$tmpfile" | xargs && \
+  od -An -v -tx1 -j 2710 -N 8 "$$tmpfile" | xargs && \
+  run ffmpeg$(PROGSSUF)$(EXESUF) -nostdin -v error -xerror \
+  -decryption_key 00112233445566778899aabbccddeeff -i "$$target_tmpfile" \
+  -map 0 -c copy -f crc -
+
 # Interleave two encrypted tracks in each moof after normalizing omit_tfhd_offset.
 FATE_MOV_FFMPEG_SAMPLES-$(call REMUX, MP4 MOV, AAC_DECODER) += fate-mov-aac-cenc-frag-2tracks
 fate-mov-aac-cenc-frag-2tracks: CMD = transcode mp4 $(TARGET_SAMPLES)/aac/al04_44.mp4 mp4 \
@@ -866,6 +929,16 @@ fate-mov-dovi-hvce-mp4-to-mp4: CMD = transcode mov $(TARGET_SAMPLES)/mov/dovi-p7
 FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call REMUX, MP4 MOV, MATROSKA_DEMUXER HEVC_DECODER) \
                           += fate-mov-dovi-hvce-mkv-to-mp4
 fate-mov-dovi-hvce-mkv-to-mp4: CMD = transcode matroska $(TARGET_SAMPLES)/mkv/dovi-p7-hvce.mkv mp4 "-map 0 -c copy -strict unofficial" "-map 0 -c copy" "-show_entries stream_side_data_list -select_streams v"
+
+# The sample contains two S_VOBSUB tracks whose CodecPrivate the Matroska
+# demuxer passes through as extradata: the first carries a full 16-value
+# palette: line, the second a palette: line with a single value. The muxer
+# must only claim a palette when all 16 values were parsed; for the short
+# line it must not write a palette block at all, as the remaining entries
+# would be uninitialised stack data.
+FATE_MOV_FFMPEG_FFPROBE_SAMPLES-$(call REMUX, MP4 MOV, MATROSKA_DEMUXER) \
+                          += fate-mov-mp4-dvdsub-short-palette
+fate-mov-mp4-dvdsub-short-palette: CMD = transcode matroska $(TARGET_SAMPLES)/mkv/dvdsub-short-palette.mkv mp4 "-map 0 -c copy" "-map 0 -c copy" "-show_entries stream=index,codec_name,extradata_size,extradata_hash -show_data_hash CRC32"
 
 FATE_MOV_FFMPEG_SAMPLES-$(call REMUX, MP4 MOV, H264_PARSER) \
                           += fate-mov-mp4-multiple-stsd-muxing

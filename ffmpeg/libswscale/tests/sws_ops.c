@@ -41,7 +41,7 @@ static int print_ops(SwsContext *ctx, const SwsOpList *ops, SwsCompiledOp *out)
 
     const SwsUOpFlags flags = SWS_UOP_FLAG_EXPAND_BIT
                             | SWS_UOP_FLAG_READ_PALETTE
-                            | SWS_UOP_FLAG_PUNNING
+                            | SWS_UOP_FLAG_PUN_FLOAT
                             | SWS_UOP_FLAG_NO_DATA;
     int ret = ff_sws_ops_translate(ctx, ops, flags, uops);
     if (ret == AVERROR(ENOTSUP))
@@ -78,7 +78,8 @@ static const SwsOpBackend backend_print = {
     .compile = print_ops,
 };
 
-static int print_passes(SwsContext *ctx, void *graph, SwsOpList *ops)
+static int print_passes(SwsContext *ctx, void *graph, int threadnr,
+                        SwsOpList *ops)
 {
     av_log(NULL, AV_LOG_INFO, "%s %dx%d -> %s %dx%d:\n",
            av_get_pix_fmt_name(ops->src.format),
@@ -177,7 +178,12 @@ bad_option:
 
     av_log_set_callback(log_stdout);
 
-    ret = ff_sws_enum_op_lists(ctx, graph, NULL, src_fmt, dst_fmt, print_passes);
+    const enum AVPixelFormat src_fmts[] = { src_fmt, AV_PIX_FMT_NONE };
+    const enum AVPixelFormat dst_fmts[] = { dst_fmt, AV_PIX_FMT_NONE };
+    ret = ff_sws_enum_op_lists(ctx, graph,
+                               src_fmt != AV_PIX_FMT_NONE ? src_fmts : NULL,
+                               dst_fmt != AV_PIX_FMT_NONE ? dst_fmts : NULL,
+                               ENUM_SCALE_ALL, print_passes);
     if (ret < 0)
         goto fail;
 

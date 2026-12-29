@@ -222,7 +222,7 @@ typedef struct HLSContext {
     int use_localtime_mkdir;///< flag to mkdir dirname in timebased filename
     int allowcache;
     int64_t recording_time;
-    int64_t max_seg_size; // every segment file max size
+    int max_seg_size;     // every segment file max size
 
     char *baseurl;
     char *vtt_format_options_str;
@@ -499,6 +499,9 @@ static int flush_dynbuf(VariantStream *vs, int *range_length, int final)
     if (!ctx->pb) {
         return AVERROR(EINVAL);
     }
+    /* the output was closed and not opened again */
+    if (!vs->out)
+        return AVERROR(EIO);
 
     if (!final) {
         int ret = av_write_frame(ctx, NULL);
@@ -913,7 +916,7 @@ static int hls_mux_init(AVFormatContext *s, VariantStream *vs)
     AVFormatContext *oc;
     AVFormatContext *vtt_oc = NULL;
     int remaining_options;
-    int i, ret;
+    int i, j, ret;
 
     ret = avformat_alloc_output_context2(&vs->avf, vs->oformat, NULL, NULL);
     if (ret < 0)
@@ -969,10 +972,19 @@ static int hls_mux_init(AVFormatContext *s, VariantStream *vs)
         st->id = vs->streams[i]->id;
     }
 
-    for (i = 0; i < s->nb_programs; i++) {
-        ret = av_program_copy(oc, (const AVFormatContext *)s, s->programs[i]->id, 0);
+    if (s->nb_programs) {
+        int *stream_map = av_malloc_array(s->nb_streams, sizeof(*stream_map));
+        if (!stream_map)
+            return AVERROR(ENOMEM);
+        for (i = 0; i < s->nb_streams; i++)
+            stream_map[i] = -1;
+        for (i = j = 0; i < vs->nb_streams; i++)
+            if (vs->streams[i]->codecpar->codec_type != AVMEDIA_TYPE_SUBTITLE)
+                stream_map[vs->streams[i]->index] = j++;
+        ret = ff_programs_copy(oc, s, stream_map);
+        av_free(stream_map);
         if (ret < 0) {
-            av_log(s, AV_LOG_ERROR, "unable to transfer program %d to child muxer\n", s->programs[i]->id);
+            av_log(s, AV_LOG_ERROR, "unable to transfer programs to child muxer\n");
             return ret;
         }
     }
@@ -2069,8 +2081,10 @@ static int hls_start(AVFormatContext *s, VariantStream *vs, int defer_vtt)
                 /* append temp file content into single file */
                 av_freep(&vs->basename);
                 vs->basename = av_asprintf("%s", oc->url);
-            } else {
-                vs->basename_tmp = vs->basename;
+                if (!vs->basename_tmp || !vs->basename) {
+                    err = AVERROR(ENOMEM);
+                    goto fail;
+                }
             }
             set_http_options(s, &options, c);
             if (!vs->out_single_file)
@@ -2080,7 +2094,7 @@ static int hls_start(AVFormatContext *s, VariantStream *vs, int defer_vtt)
                     goto fail;
                 }
 
-            if ((err = hlsenc_io_open(s, &vs->out, vs->basename_tmp, &options)) < 0) {
+            if ((err = hlsenc_io_open(s, &vs->out, vs->basename_tmp ? vs->basename_tmp : vs->basename, &options)) < 0) {
                 if (c->ignore_io_errors)
                     err = 0;
                 goto fail;
@@ -2664,7 +2678,7 @@ static int hls_write_header(AVFormatContext *s)
                 if ((outer_st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) &&
                     (outer_st->codecpar->bit_rate > hls->max_seg_size)) {
                     av_log(s, AV_LOG_WARNING, "Your video bitrate is bigger than hls_segment_size, "
-                           "(%"PRId64 " > %"PRId64 "), the result maybe not be what you want.",
+                           "(%"PRId64 " > %d), the result maybe not be what you want.",
                            outer_st->codecpar->bit_rate, hls->max_seg_size);
                 }
             }
@@ -2974,6 +2988,9 @@ static int hls_write_packet(AVFormatContext *s, AVPacket *pkt)
                     return ret;
                 }
                 vs->size = range_length;
+                /* the file starts with earlier segments */
+                if (hls->max_seg_size > 0 && !hls->key_info_file && !hls->encrypt)
+                    vs->size -= vs->start_pos;
                 ret = hlsenc_io_close(s, &vs->out, filename);
                 if (ret < 0) {
                     av_log(s, AV_LOG_WARNING, "upload segment failed,"
@@ -3095,6 +3112,7 @@ static void hls_deinit(AVFormatContext *s)
         }
 
         av_freep(&vs->basename);
+        av_freep(&vs->basename_tmp);
         av_freep(&vs->base_output_dirname);
         av_freep(&vs->fmp4_init_filename);
         av_freep(&vs->vtt_basename);
@@ -3191,9 +3209,12 @@ static int hls_write_trailer(struct AVFormatContext *s)
         }
         ret = flush_dynbuf(vs, &range_length, 1);
         if (ret < 0)
-            goto failed;
+            goto child_failed;
 
         vs->size = range_length;
+        if (hls->max_seg_size > 0 && !(hls->flags & HLS_SINGLE_FILE) &&
+            !hls->key_info_file && !hls->encrypt)
+            vs->size -= vs->start_pos;
         ret = hlsenc_io_close(s, &vs->out, filename);
         if (ret < 0) {
             av_log(s, AV_LOG_WARNING, "upload segment failed, will retry with a new http session.\n");

@@ -20,7 +20,6 @@
 #include <string.h>
 
 #include "libavutil/common.h"
-#include "libavutil/intreadwrite.h"
 #include "libavutil/mem.h"
 #include "libavutil/mem_internal.h"
 
@@ -28,13 +27,6 @@
 #include "libswscale/swscale_internal.h"
 
 #include "checkasm.h"
-
-#define randomize_buffers(buf, size)      \
-    do {                                  \
-        int j;                            \
-        for (j = 0; j < size; j+=4)       \
-            AV_WN32(buf + j, rnd());      \
-    } while (0)
 
 static void yuv2planeX_8_ref(const int16_t *filter, int filterSize,
                              const int16_t **src, uint8_t *dest, int dstW,
@@ -141,8 +133,8 @@ static void check_yuv2yuv1(int accurate)
     LOCAL_ALIGNED_16(uint8_t, dst1, [DEST_SIZE]);
     LOCAL_ALIGNED_8(uint8_t, dither, [8]);
 
-    randomize_buffers((uint8_t*)dither, 8);
-    randomize_buffers((uint8_t*)src_pixels, LARGEST_INPUT_SIZE * sizeof(int16_t));
+    checkasm_randomize(dither, 8);
+    checkasm_randomize(src_pixels, LARGEST_INPUT_SIZE * sizeof(int16_t));
     sws = sws_alloc_context();
     if (accurate)
         sws->flags |= SWS_ACCURATE_RND;
@@ -158,7 +150,7 @@ static void check_yuv2yuv1(int accurate)
             if (check_func(c->yuv2plane1, "yuv2yuv1_%d_%d_%s", offset, dstW, accurate_str)){
                 /* dst0 and dst1 start bit-identical so that any write outside
                  * of the dstW output window shows up as a guard mismatch. */
-                randomize_buffers(dst0, DEST_SIZE);
+                checkasm_randomize(dst0, DEST_SIZE);
                 memcpy(dst1, dst0, DEST_SIZE);
                 dst_ref = dst0 + DEST_GUARD;
                 dst_new = dst1 + DEST_GUARD;
@@ -221,18 +213,18 @@ static void check_yuv2yuvX(int accurate, int bit_depth, int dst_pix_format)
                        int dstW, const uint8_t *dither, int offset);
 
     const int16_t **src;
-    LOCAL_ALIGNED_16(int16_t, src_pixels, [LARGEST_FILTER * LARGEST_INPUT_SIZE]);
-    LOCAL_ALIGNED_16(int16_t, filter_coeff, [LARGEST_FILTER]);
-    LOCAL_ALIGNED_16(uint16_t, dst0, [LARGEST_INPUT_SIZE]);
-    LOCAL_ALIGNED_16(uint16_t, dst1, [LARGEST_INPUT_SIZE]);
-    LOCAL_ALIGNED_16(uint8_t, dither, [LARGEST_INPUT_SIZE]);
+    LOCAL_ALIGNED_64(int16_t, src_pixels, [LARGEST_FILTER * LARGEST_INPUT_SIZE]);
+    LOCAL_ALIGNED_64(int16_t, filter_coeff, [LARGEST_FILTER]);
+    LOCAL_ALIGNED_64(uint16_t, dst0, [LARGEST_INPUT_SIZE]);
+    LOCAL_ALIGNED_64(uint16_t, dst1, [LARGEST_INPUT_SIZE]);
+    LOCAL_ALIGNED_64(uint8_t, dither, [LARGEST_INPUT_SIZE]);
     union VFilterData{
         const int16_t *src;
         uint16_t coeff[8];
     } *vFilterData;
     uint8_t d_val = rnd();
     memset(dither, d_val, LARGEST_INPUT_SIZE);
-    randomize_buffers((uint8_t*)src_pixels, LARGEST_FILTER * LARGEST_INPUT_SIZE * sizeof(int16_t));
+    checkasm_randomize(src_pixels, LARGEST_FILTER * LARGEST_INPUT_SIZE * sizeof(int16_t));
     sws = sws_alloc_context();
     sws->dst_format = dst_pix_format;
     if (accurate)
@@ -338,8 +330,8 @@ static void check_yuv2nv12cX(int accurate)
     LOCAL_ALIGNED_16(uint8_t, dither, [LARGEST_INPUT_SIZE]);
     uint8_t d_val = rnd();
     memset(dither, d_val, LARGEST_INPUT_SIZE);
-    randomize_buffers((uint8_t*)srcU_pixels, LARGEST_FILTER * LARGEST_INPUT_SIZE * sizeof(int16_t));
-    randomize_buffers((uint8_t*)srcV_pixels, LARGEST_FILTER * LARGEST_INPUT_SIZE * sizeof(int16_t));
+    checkasm_randomize(srcU_pixels, LARGEST_FILTER * LARGEST_INPUT_SIZE * sizeof(int16_t));
+    checkasm_randomize(srcV_pixels, LARGEST_FILTER * LARGEST_INPUT_SIZE * sizeof(int16_t));
     for (int i = 0; i < LARGEST_FILTER; i++) {
         srcU[i] = &srcU_pixels[i * LARGEST_INPUT_SIZE];
         srcV[i] = &srcV_pixels[i * LARGEST_INPUT_SIZE];
@@ -394,10 +386,22 @@ static void check_hscale(void)
 #define FILTER_SIZES 6
     static const int filter_sizes[FILTER_SIZES] = { 4, 8, 12, 16, 32, 40 };
 
-#define HSCALE_PAIRS 2
-    static const int hscale_pairs[HSCALE_PAIRS][2] = {
-        { 8, 15 },
-        { 8, 19 },
+    static const struct {
+        int src_bits, dst_bits;
+        enum AVPixelFormat src_format;
+    } hscale_pairs[] = {
+        {  8, 15, AV_PIX_FMT_YUV420P   },
+        {  8, 19, AV_PIX_FMT_YUV420P   },
+        {  9, 15, AV_PIX_FMT_YUV420P9  },
+        {  9, 19, AV_PIX_FMT_YUV420P9  },
+        { 10, 15, AV_PIX_FMT_YUV420P10 },
+        { 10, 19, AV_PIX_FMT_YUV420P10 },
+        { 12, 15, AV_PIX_FMT_YUV420P12 },
+        { 12, 19, AV_PIX_FMT_YUV420P12 },
+        { 14, 15, AV_PIX_FMT_YUV420P14 },
+        { 14, 19, AV_PIX_FMT_YUV420P14 },
+        { 16, 15, AV_PIX_FMT_YUV420P16 },
+        { 16, 19, AV_PIX_FMT_YUV420P16 },
     };
 
 #define LARGEST_INPUT_SIZE 512
@@ -406,15 +410,16 @@ static void check_hscale(void)
     int i, j, fsi, hpi, width, dstWi;
 
     // padded
-    LOCAL_ALIGNED_32(uint8_t, src, [FFALIGN(SRC_PIXELS + MAX_FILTER_WIDTH - 1, 4)]);
-    LOCAL_ALIGNED_32(uint32_t, dst0, [SRC_PIXELS]);
-    LOCAL_ALIGNED_32(uint32_t, dst1, [SRC_PIXELS]);
+    LOCAL_ALIGNED_64(uint16_t, src_buf, [FFALIGN(SRC_PIXELS + MAX_FILTER_WIDTH - 1, 4)]);
+    const uint8_t *src = (const uint8_t *) src_buf;
+    LOCAL_ALIGNED_64(uint32_t, dst0, [SRC_PIXELS]);
+    LOCAL_ALIGNED_64(uint32_t, dst1, [SRC_PIXELS]);
 
     // padded
-    LOCAL_ALIGNED_32(int16_t, filter, [SRC_PIXELS * MAX_FILTER_WIDTH + MAX_FILTER_WIDTH]);
-    LOCAL_ALIGNED_32(int32_t, filterPos, [SRC_PIXELS]);
-    LOCAL_ALIGNED_32(int16_t, filterAvx2, [SRC_PIXELS * MAX_FILTER_WIDTH + MAX_FILTER_WIDTH]);
-    LOCAL_ALIGNED_32(int32_t, filterPosAvx, [SRC_PIXELS]);
+    LOCAL_ALIGNED_64(int16_t, filter, [SRC_PIXELS * MAX_FILTER_WIDTH + MAX_FILTER_WIDTH]);
+    LOCAL_ALIGNED_64(int32_t, filterPos, [SRC_PIXELS]);
+    LOCAL_ALIGNED_64(int16_t, filterAvx2, [SRC_PIXELS * MAX_FILTER_WIDTH + MAX_FILTER_WIDTH]);
+    LOCAL_ALIGNED_64(int32_t, filterPosAvx, [SRC_PIXELS]);
 
     // The dst parameter here is either int16_t or int32_t but we use void* to
     // just cover both cases.
@@ -422,12 +427,17 @@ static void check_hscale(void)
                  const uint8_t *src, const int16_t *filter,
                  const int32_t *filterPos, int filterSize);
 
-    randomize_buffers(src, SRC_PIXELS + MAX_FILTER_WIDTH - 1);
+    for (hpi = 0; hpi < FF_ARRAY_ELEMS(hscale_pairs); hpi++) {
+        const int src_bits = hscale_pairs[hpi].src_bits;
+        const int dst_bits = hscale_pairs[hpi].dst_bits;
+        const enum AVPixelFormat src_format = hscale_pairs[hpi].src_format;
 
-    for (hpi = 0; hpi < HSCALE_PAIRS; hpi++) {
-        const int src_bits = hscale_pairs[hpi][0];
-        const int dst_bits = hscale_pairs[hpi][1];
-        const enum AVPixelFormat src_format = AV_PIX_FMT_YUV420P;
+        if (src_bits > 8) {
+            checkasm_randomize_mask16(src_buf, SRC_PIXELS + MAX_FILTER_WIDTH - 1,
+                                      (1 << src_bits) - 1);
+        } else {
+            checkasm_randomize(src_buf, SRC_PIXELS + MAX_FILTER_WIDTH - 1);
+        }
 
         for (fsi = 0; fsi < FILTER_SIZES; fsi++) {
             for (dstWi = 0; dstWi < FF_ARRAY_ELEMS(input_sizes); dstWi++) {
@@ -453,10 +463,11 @@ static void check_hscale(void)
                     // The coefficients sum to the 1.0 point for the hscale
                     // functions (1 << 14).
 
+                    const int coeff = (1 << 14) / (width - 1);
                     for (j = 0; j < width; j++) {
-                        filter[i * width + j] = -((1 << 14) / (width - 1));
+                        filter[i * width + j] = -coeff;
                     }
-                    filter[i * width + (rnd() % width)] = ((1 << 15) - 1);
+                    filter[i * width + (rnd() % width)] = (1 << 14) + (width - 1) * coeff;
                 }
 
                 for (i = 0; i < MAX_FILTER_WIDTH; i++) {
@@ -468,8 +479,8 @@ static void check_hscale(void)
                 }
                 memcpy(filterAvx2, filter, sizeof(uint16_t) * (SRC_PIXELS * MAX_FILTER_WIDTH + MAX_FILTER_WIDTH));
 
-                ff_sws_hscale_dsp_init(&dsp_c, src_bits, dst_bits, width, 0);
-                ff_sws_hscale_dsp_init(&dsp_a, src_bits, dst_bits, width, cpu_flags);
+                ff_sws_hscale_dsp_init(&dsp_c, src_bits, dst_bits, filterPos, width, dstW, 0);
+                ff_sws_hscale_dsp_init(&dsp_a, src_bits, dst_bits, filterPos, width, dstW, cpu_flags);
                 assert(!dsp_c.shuffle);
                 if (dsp_a.shuffle)
                     dsp_a.shuffle(filterPosAvx, width, filterAvx2, dstW);
@@ -531,7 +542,7 @@ static void check_hyscale_fast(void)
                 int srcW = FFMIN(HSCALE_FAST_SRC_SIZE,
                                  (dstW * xInc) >> 16);
 
-                randomize_buffers(src, srcW + 16);
+                checkasm_randomize(src, srcW + 16);
                 memset(dst0, 0, dstW * sizeof(dst0[0]));
                 memset(dst1, 0, dstW * sizeof(dst1[0]));
 
@@ -583,8 +594,8 @@ static void check_hcscale_fast(void)
                 int srcW = FFMIN(HCSCALE_FAST_SRC_SIZE,
                                  (dstW * xInc) >> 16);
 
-                randomize_buffers(src1, srcW + 16);
-                randomize_buffers(src2, srcW + 16);
+                checkasm_randomize(src1, srcW + 16);
+                checkasm_randomize(src2, srcW + 16);
                 memset(dst0, 0, dstW * sizeof(dst0[0]));
                 memset(dst1, 0, dstW * sizeof(dst1[0]));
                 memset(dst2, 0, dstW * sizeof(dst2[0]));
