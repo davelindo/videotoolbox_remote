@@ -27,11 +27,12 @@
 #endif
 
 #include "libavutil/bprint.h"
+#include "libavutil/cpu.h"
 #include "libavutil/error.h"
 #include "libavutil/macros.h"
 #include "libavutil/mem.h"
+#include "libavutil/pixdesc.h"
 #include "libavutil/pixfmt.h"
-#include "libavutil/thread.h"
 #include "libavutil/tree.h"
 #include "ops.h"
 #include "ops_dispatch.h"
@@ -95,6 +96,13 @@ static void print_params(AVBPrint *bp, const SwsUOp *uop, bool designated)
         FMT_SUB("par.pack.pattern", "%d, %d, %d, %d",
                 par->pack.pattern[0], par->pack.pattern[1],
                 par->pack.pattern[2], par->pack.pattern[3]);
+        break;
+    case SWS_UOP_ADD:
+    case SWS_UOP_MIN:
+    case SWS_UOP_MAX:
+        FMT_SUB("par.vec4.indices", "%d, %d, %d, %d",
+                par->vec4.indices[0], par->vec4.indices[1],
+                par->vec4.indices[2], par->vec4.indices[3]);
         break;
     case SWS_UOP_CLEAR:
         FMT("par.clear.one",  "0x%x", par->clear.one);
@@ -161,14 +169,20 @@ static int generate_entry_nasm(void *opaque, void *key)
     return 0;
 }
 
+/* One per slice thread */
 struct EnumPriv {
     const struct Backend *backend;
     struct AVTreeNode *root;
-    AVMutex lock;
+    SwsContext *ctx;
+    SwsGraph *graph;
+    int ret;
 };
 
-static int register_uop(struct EnumPriv *s, const SwsUOp *uop)
+static int register_uop(struct EnumPriv *s, SwsUOp *uop)
 {
+    if (av_tree_find(s->root, uop, ff_sws_uop_cmp_v, NULL))
+        return 0;
+
     SwsUOp *key = av_memdup(uop, sizeof(*uop));
     if (!key)
         return AVERROR(ENOMEM);
@@ -180,9 +194,7 @@ static int register_uop(struct EnumPriv *s, const SwsUOp *uop)
         return AVERROR(ENOMEM);
     }
 
-    ff_mutex_lock(&s->lock);
     av_tree_insert(&s->root, key, ff_sws_uop_cmp_v, &node);
-    ff_mutex_unlock(&s->lock);
     if (node) {
         av_free(node);
         av_free(key);
@@ -201,7 +213,13 @@ static int register_flags(SwsContext *ctx, const SwsOpList *ops, SwsUOpFlags fla
         goto fail;
 
     for (int i = 0; i < uops->num_ops; i++) {
-        ret = register_uop(ctx->opaque, &uops->ops[i]);
+        SwsUOp *uop = &uops->ops[i];
+        if (flags & SWS_UOP_FLAG_PUN_BYTE) {
+            if (ff_sws_uop_is_type_invariant(uop->uop))
+                uop->type = SWS_PIXEL_U8;
+        }
+
+        ret = register_uop(ctx->opaque, uop);
         if (ret < 0)
             goto fail;
     }
@@ -213,7 +231,7 @@ fail:
 
 enum {
     COMMON_FLAGS = SWS_UOP_FLAG_EXPAND_BIT | SWS_UOP_FLAG_READ_PALETTE |
-                   SWS_UOP_FLAG_PUNNING,
+                   SWS_UOP_FLAG_PUN_FLOAT,
 };
 
 typedef struct Backend {
@@ -230,7 +248,7 @@ static const Backend backends[] = {
     }, {
         .name  = "x86",
         .guard = "SWSCALE_X86_UOPS_MACROS_H",
-        .flags = COMMON_FLAGS | SWS_UOP_FLAG_PSHUFB,
+        .flags = COMMON_FLAGS | SWS_UOP_FLAG_PSHUFB | SWS_UOP_FLAG_PUN_BYTE,
     },
 };
 
@@ -261,21 +279,20 @@ static const SwsOpBackend backend_uops = {
     .compile = register_uops,
 };
 
-static int register_all_uops(SwsContext *ctx, void *graph, SwsOpList *ops)
+static int register_all_uops(SwsContext *ctx, void *opaque, int threadnr,
+                             SwsOpList *ops)
 {
+    const struct EnumPriv *threads = opaque;
+    const struct EnumPriv *s = &threads[threadnr];
+
     /* ff_sws_compile_pass() takes over ownership of `ops` */
     SwsOpList *copy = ff_sws_op_list_duplicate(ops);
     if (!copy)
         return AVERROR(ENOMEM);
 
     const int flags = SWS_OP_FLAG_DRY_RUN | SWS_OP_FLAG_SPLIT_MEMCPY;
-    return ff_sws_compile_pass(graph, &backend_uops, &copy, flags, NULL, NULL);
+    return ff_sws_compile_pass(s->graph, &backend_uops, &copy, flags, NULL, NULL);
 }
-
-static const SwsFlags flags_list[] = {
-    0,
-    SWS_ACCURATE_RND,   /* may insert extra 1x1 dither ops (for accurate rounding) */
-};
 
 /* Limit the range of av_tree_enumerate() to only matching uop and type */
 static int enum_type(void *opaque, void *elem)
@@ -301,72 +318,173 @@ static void free_uops(struct AVTreeNode **root)
     *root = NULL;
 }
 
+static int merge_uop(void *opaque, void *key)
+{
+    struct EnumPriv *s = opaque;
+    int ret = register_uop(s, key);
+    if (ret < 0)
+        s->ret = ret;
+    return 0;
+}
+
+/* Returns representative 4:4:4 planar pixel formats */
+static bool is_representative(enum AVPixelFormat fmt, const AVPixFmtDescriptor *desc)
+{
+    if (!desc->nb_components || (desc->flags & AV_PIX_FMT_FLAG_PAL))
+        return false; /* pseudo-formats */
+    if (av_pix_fmt_count_planes(fmt) != desc->nb_components)
+        return false; /* packed formats */
+
+    const int depth  = desc->comp[0].depth;
+    const bool be    = desc->flags & AV_PIX_FMT_FLAG_BE;
+    const bool alpha = desc->flags & AV_PIX_FMT_FLAG_ALPHA;
+    if (be && alpha)
+        return false; /* redundant, already enumerated individually */
+    if (desc->log2_chroma_w || desc->log2_chroma_h)
+        return false; /* doesn't affect the color encoding */
+    if (desc->flags & AV_PIX_FMT_FLAG_FLOAT)
+        return depth == 32; /* all float formats are equivalent; pick one */
+    if (depth % 8 == 0)
+        return true; /* standard, full range formats */
+
+    /* Include exactly one reduced bit depth format */
+    return depth == 10 && !be && !alpha && !desc->comp[0].shift;
+}
+
+/* Enumerate a representative subset of all possible conversion paths */
+static int enum_subset(SwsContext *ctx, struct EnumPriv *threads)
+{
+#define REGISTER(SRC, DST, FLAGS)                                               \
+    do {                                                                        \
+        int ret = ff_sws_enum_op_lists(ctx, threads, SRC, DST, FLAGS,           \
+                                       register_all_uops);                      \
+        if (ret < 0)                                                            \
+            return ret;                                                         \
+    } while (0)
+
+    /* Representative subset of formats: covers one planar pixel format of
+     * each value range, bit depth, and color system */
+    enum AVPixelFormat subset[AV_PIX_FMT_NB + 1];
+    const AVPixFmtDescriptor *desc = NULL;
+    int nb_sub = 0;
+
+    while ((desc = av_pix_fmt_desc_next(desc))) {
+        enum AVPixelFormat fmt = av_pix_fmt_desc_get_id(desc);
+        if (is_representative(fmt, desc))
+            subset[nb_sub++] = fmt;
+    }
+    subset[nb_sub] = AV_PIX_FMT_NONE;
+
+    /**
+     * All direct unscaled format conversions. We (separately) enumerate the
+     * possible color ranges/spaces, as some of these collapse into shifts.
+     */
+    REGISTER(  NULL,   NULL, ENUM_COLOR_RANGE | ENUM_ROUNDING);
+    REGISTER(  NULL,   NULL, ENUM_COLOR_SPACE);
+
+    /**
+     * All scaling + matrix configurations. The exact choice of scaler doesn't
+     * affect the generated uops, so long as we hit all special/fast paths.
+     */
+    REGISTER(  NULL,   NULL, ENUM_SCALE_VERT | ENUM_COLOR_SPACE);
+    REGISTER(  NULL, subset, ENUM_SCALE_HORZ | ENUM_SCALER);
+
+    /**
+     * All colorspace conversion chains; limited to the representative formats
+     * only. This results in the same op list since color processing only
+     * depends on the bit depth; not the exact layout.
+     */
+    REGISTER(subset, subset, ENUM_COLOR_ALL);
+    REGISTER(subset, subset, ENUM_LUT3D);
+
+    return 0;
+#undef REGISTER
+}
+
+/* Exhaustively enumerate all possible conversion paths */
+static int enum_exhaustive(SwsContext *ctx, struct EnumPriv *threads)
+{
+    SwsEnumFlags flags = ENUM_SCALE_ALL | ENUM_COLOR_ALL | ENUM_ROUNDING |
+                         ENUM_DITHER    | ENUM_LUT3D;
+
+    int ret = ff_sws_enum_op_lists(ctx, threads, NULL, NULL, flags, register_all_uops);
+    if (ret < 0)
+        return ret;
+
+    /* Exception: Scaler variants only affect the scaling ops themselves */
+    return ff_sws_enum_op_lists(ctx, threads, NULL, NULL,
+                                ENUM_SCALE_ALL | ENUM_SCALER,
+                                register_all_uops);
+}
+
 /**
  * Collect all unique SwsUOps used by `backend` into a newly allocated tree.
  *
- * This function can be quite slow as it iterates over every possible
- * combination of pixel formats and flags.
+ * This function can be quite slow as it iterates over many combinations of
+ * pixel formats and options.
  *
  * Returns 0 or a negative error code. On success, the tree is returned via
  * `root`, and must be freed with free_uops() by the caller.
  */
-static int collect_uops(struct AVTreeNode **root, const Backend *backend)
+static int collect_uops(struct AVTreeNode **root, const Backend *backend,
+                        bool exhaustive)
 {
-    struct EnumPriv s = { .backend = backend };
-    SwsLut3D *lut3d = NULL;
-    int ret = ff_mutex_init(&s.lock, NULL);
-    if (ret)
-        return AVERROR(ENOSYS);
+    int ret;
 
-    /* Allocate dummy graph and context for ff_sws_compile_pass() */
-    SwsGraph *graph = ff_sws_graph_alloc();
-    SwsContext *ctx = sws_alloc_context();
-    if (!graph || !ctx) {
+    /* Use slice threading to speed up tree building */
+    int nb_threads = av_cpu_count();
+    nb_threads = FFMAX(nb_threads, 1);
+    struct EnumPriv *threads = av_calloc(nb_threads, sizeof(*threads));
+    if (!threads) {
         ret = AVERROR(ENOMEM);
         goto fail;
     }
 
-    /* Use this to plumb the enum state through all the layers of abstraction */
-    graph->ctx = ctx;
-    ctx->opaque = &s;
-    ctx->scaler = SWS_SCALE_BILINEAR; /* cheaper to generate filter kernels */
-    ctx->threads = 0; /* use slice threading to speed up tree building */
+    for (int i = 0; i < nb_threads; i++) {
+        struct EnumPriv *s = &threads[i];
+        s->backend = backend;
 
-    /* Allocate dummy 3DLUT to force generation of SWS_UOP_LUT_3D */
-    lut3d = ff_sws_lut3d_alloc();
-    if (!lut3d) {
-        ret = AVERROR(ENOMEM);
-        goto fail;
-    }
-    ret = ff_sws_enum_op_lists(ctx, graph, lut3d, AV_PIX_FMT_NONE,
-                               AV_PIX_FMT_NONE, register_all_uops);
-    if (ret < 0)
-        goto fail;
-
-    lut3d->dynamic = true;
-    ret = ff_sws_enum_op_lists(ctx, graph, lut3d, AV_PIX_FMT_NONE,
-                               AV_PIX_FMT_NONE, register_all_uops);
-    if (ret < 0)
-        goto fail;
-
-    /* Register all unique uops over every relevant combination of flags */
-    for (int i = 0; i < FF_ARRAY_ELEMS(flags_list); i++) {
-        ctx->flags = flags_list[i];
-        ret = ff_sws_enum_op_lists(ctx, graph, NULL, AV_PIX_FMT_NONE,
-                                   AV_PIX_FMT_NONE, register_all_uops);
-        if (ret < 0)
+        /* Allocate dummy graph and context for ff_sws_compile_pass() */
+        s->graph = ff_sws_graph_alloc();
+        s->ctx = sws_alloc_context();
+        if (!s->graph || !s->ctx) {
+            ret = AVERROR(ENOMEM);
             goto fail;
+        }
+
+        /* Use this to plumb the enum state through all the layers of abstraction */
+        s->graph->ctx  = s->ctx;
+        s->ctx->opaque = s;
     }
 
-    *root = s.root;
-    s.root = NULL;
+    struct EnumPriv *s = &threads[0];
+    SwsContext *ctx = s->ctx;
+
+    /* Parameters that affect ff_sws_enum_op_lists() / ff_sws_op_list_generate() */
+    ctx->scaler  = SWS_SCALE_BILINEAR; /* cheaper to generate filter kernels */
+    ctx->threads = nb_threads;
+
+    ret = exhaustive ? enum_exhaustive(ctx, threads)
+                     : enum_subset(ctx, threads);
+    if (ret < 0)
+        goto fail;
+
+    /* Merge the resulting uop trees into the first thread's */
+    for (int i = 1; i < nb_threads; i++)
+        av_tree_enumerate(threads[i].root, s, NULL, merge_uop);
+    if ((ret = s->ret) < 0)
+        goto fail;
+
+    *root = s->root;
+    s->root = NULL;
 
 fail:
-    av_refstruct_unref(&lut3d);
-    free_uops(&s.root);
-    ff_mutex_destroy(&s.lock);
-    ff_sws_graph_free(&graph);
-    sws_free_context(&ctx);
+    for (int i = 0; threads && i < nb_threads; i++) {
+        free_uops(&threads[i].root);
+        ff_sws_graph_free(&threads[i].graph);
+        sws_free_context(&threads[i].ctx);
+    }
+    av_free(threads);
     return ret;
 }
 
@@ -486,9 +604,10 @@ static int write_file(const char *path, const char *str)
 
 static int usage(void)
 {
-    fprintf(stderr, "Usage: uops_macros_gen [-backend BACKEND] [-nasm FILE]\n"
+    fprintf(stderr, "Usage: uops_macros_gen [-backend BACKEND] [-nasm FILE] [-exhaustive]\n"
                     "Writes C macros to stdout, and optionally NASM macros to FILE\n"
-                    "BACKEND is one of: c (default), x86\n");
+                    "BACKEND is one of: c (default), x86\n"
+                    "-exhaustive enumerates every combination of options (slow)\n");
     return 1;
 }
 
@@ -500,22 +619,25 @@ int main(int argc, char **argv)
 
     const Backend *backend = &backends[0];
     const char *nasm_path = NULL;
-    for (int i = 1; i < argc; i += 2) {
-        if (i + 1 >= argc)
+    bool exhaustive = false;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "-exhaustive")) {
+            exhaustive = true;
+        } else if (i + 1 >= argc) {
             return usage();
-        if (!strcmp(argv[i], "-backend")) {
-            backend = find_backend(argv[i + 1]);
+        } else if (!strcmp(argv[i], "-backend")) {
+            backend = find_backend(argv[++i]);
             if (!backend)
                 return usage();
         } else if (!strcmp(argv[i], "-nasm")) {
-            nasm_path = argv[i + 1];
+            nasm_path = argv[++i];
         } else {
             return usage();
         }
     }
 
     struct AVTreeNode *root = NULL;
-    int ret = collect_uops(&root, backend);
+    int ret = collect_uops(&root, backend, exhaustive);
     if (ret < 0)
         return ret;
 
