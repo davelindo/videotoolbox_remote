@@ -39,6 +39,21 @@
 #endif
 
 /*********************************************************************/
+static uint16_t vec4_to_mask(const SwsAArch64UOpImplParams *p, const SwsVec4UOp *vec4)
+{
+    uint16_t mask = 0;
+    for (int i = 0; i < 4; i++) {
+        if (!(p->mask & SWS_COMP(i))) {
+            NIBBLE_SET(mask, i, 0xf);
+        } else if (vec4->indices[i] < 0) {
+            /* no-op */
+        } else {
+            NIBBLE_SET(mask, i, 0xa + vec4->indices[i]);
+        }
+    }
+    return mask;
+}
+
 static uint16_t clear_to_mask(const SwsClearUOp *clear)
 {
     uint16_t mask = 0;
@@ -136,6 +151,15 @@ static int aarch64_uop_impl_cmp(const void *a, const void *b)
         if (para->shift.amount != parb->shift.amount)
             return (int) para->shift.amount - parb->shift.amount;
         break;
+    case SWS_UOP_ADD:
+    case SWS_UOP_MIN:
+    case SWS_UOP_MAX: {
+        uint16_t ia = vec4_to_mask(pa, &para->vec4);
+        uint16_t ib = vec4_to_mask(pb, &parb->vec4);
+        if (ia != ib)
+            return (int) ia - ib;
+        break;
+    }
     case SWS_UOP_CLEAR: {
         uint16_t ia = clear_to_mask(&para->clear);
         uint16_t ib = clear_to_mask(&parb->clear);
@@ -210,7 +234,7 @@ static int collect_ops_compile(SwsContext *ctx, const SwsOpList *ops,
     if (!uops)
         return AVERROR(ENOMEM);
 
-    SwsUOpFlags flags = SWS_UOP_FLAG_PUNNING;
+    SwsUOpFlags flags = SWS_UOP_FLAG_PUN_FLOAT;
     ret = ff_sws_ops_translate(ctx, ops, flags, uops);
     if (ret == AVERROR(ENOTSUP)) {
         ret = 0;
@@ -254,7 +278,8 @@ static const SwsOpBackend backend_collect = {
 };
 
 /*********************************************************************/
-static int register_op(SwsContext *ctx, void *opaque, SwsOpList *ops)
+static int register_op(SwsContext *ctx, void *opaque, int threadnr,
+                       SwsOpList *ops)
 {
     /* Skip ops lists which include filtering, since this is still not
      * supported. */
@@ -382,6 +407,11 @@ static void serialize_uop(AVBPrint *bp, const SwsAArch64UOpImplParams *params)
     case SWS_UOP_RSHIFT:
         av_strlcatf(func_name, sizeof(func_name), "_%u", par->shift.amount);
         break;
+    case SWS_UOP_ADD:
+    case SWS_UOP_MIN:
+    case SWS_UOP_MAX:
+        av_strlcatf(func_name, sizeof(func_name), "_%04x", vec4_to_mask(params, &par->vec4));
+        break;
     case SWS_UOP_CLEAR:
         av_strlcatf(func_name, sizeof(func_name), "_%04x", clear_to_mask(&par->clear));
         break;
@@ -413,6 +443,13 @@ static void serialize_uop(AVBPrint *bp, const SwsAArch64UOpImplParams *params)
                    par->move.dst[3], par->move.dst[4], par->move.dst[5],
                    par->move.src[0], par->move.src[1], par->move.src[2],
                    par->move.src[3], par->move.src[4], par->move.src[5]);
+        break;
+    case SWS_UOP_ADD:
+    case SWS_UOP_MIN:
+    case SWS_UOP_MAX:
+        av_bprintf(bp, ", .par.vec4 = { .indices = {% d, % d, % d, % d} }",
+                   par->vec4.indices[0], par->vec4.indices[1],
+                   par->vec4.indices[2], par->vec4.indices[3]);
         break;
     case SWS_UOP_UNPACK:
     case SWS_UOP_PACK:
@@ -484,17 +521,9 @@ int main(int argc, char *argv[])
     ctx->opaque = &s;
     ctx->threads = 0; /* use slice threading to speed up tree building */
 
-    static const SwsFlags flags_list[] = {
-        0,
-        SWS_ACCURATE_RND,   /* may insert extra 1x1 dither ops (for accurate rounding) */
-    };
-    for (int i = 0; i < FF_ARRAY_ELEMS(flags_list); i++) {
-        ctx->flags = flags_list[i];
-        ret = ff_sws_enum_op_lists(ctx, graph, NULL, AV_PIX_FMT_NONE,
-                                   AV_PIX_FMT_NONE, register_op);
-        if (ret < 0)
-            break;
-    }
+    ret = ff_sws_enum_op_lists(ctx, graph, NULL, NULL,
+                               ENUM_SCALE_ALL | ENUM_ROUNDING,
+                               register_op);
 
     /**
      * Generate a C file with all the unique function parameter entries

@@ -28,6 +28,7 @@ hwaccel=${17:-none}
 report_type=${18:-standard}
 keep=${19:-0}
 test "$keep" -ge 1 || cleanfiles=${20}
+cleandir=
 
 outdir="tests/data/fate"
 outfile="${outdir}/${test}"
@@ -234,7 +235,7 @@ mxf_field_order(){
         { cat "$probe_file" >&2; return 1; }
     if [ -n "${mxf_expected_layout-}" ]; then
         awk -v expected="$mxf_expected_layout" '
-            /] FrameLayout:/ { actual = $NF }
+            /] FrameLayout:/ { actual = $NF; sub(/\r$/, "", actual) }
             END {
                 if (actual == expected)
                     exit 0
@@ -1014,6 +1015,124 @@ null(){
     :
 }
 
+# Make an empty directory for the files of the test.
+output_dir(){
+    filesdir="${outdir:?}/${test:?}.dir"
+    target_dir=${target_exec:+$target_path/}$filesdir
+    rm -rf "$filesdir" && mkdir -p "$filesdir" || return
+    test "$keep" -ge 1 || cleandir=$filesdir
+}
+
+# List every file below the output directory.
+list_files(){
+    (cd "$filesdir" && find . -type f | sort)
+}
+
+# Print the given text files of the output directory.
+show_files(){
+    for file in "$@"; do
+        echo "== $file"
+        cat "$filesdir/$file" || return
+    done
+}
+
+# Compare the packets of two inputs, given as input and output options.
+same_packets(){
+    for packets in 1 2; do
+        framecrc $1 -c copy > "$filesdir/packets$packets" || return
+        shift
+    done
+    grep -c "^[0-9]" "$filesdir/packets1" &&
+        diff -u "$filesdir/packets1" "$filesdir/packets2"
+}
+
+# Print whether ffmpeg accepts its arguments. Its errors exit with 160 to 254, 8
+# for an unknown name, or 127 in some Windows shells. It exits with 255 after a
+# signal, and crashes and sanitizers have other values. 127 can also mean that
+# ffmpeg did not run, so its exit message is required.
+try(){
+    run ffmpeg${PROGSUF}${EXECSUF} -nostdin -v verbose -y "$@" 2>"$filesdir/try.log"
+    status=$?
+    cat "$filesdir/try.log" >&2
+    grep -q "Exiting with exit code" "$filesdir/try.log" || status="$status without an exit message"
+    rm -f "$filesdir/try.log"
+    case $status in
+        0) echo accepted ;;
+        255) echo "exit status 255" ;;
+        8|127|1[6-9][0-9]|2[0-9][0-9]) echo refused ;;
+        *) echo "exit status $status" ;;
+    esac
+}
+
+# Try each further argument between the options in $1 and the output in $2. The
+# first one should be valid.
+try_options(){
+    try_input=$1
+    try_output=$2
+    shift 2
+    try_dir=$target_dir/
+    for try_opts in "$@"; do
+        try_label=$try_opts
+        while [ "$try_label" != "${try_label#*"$try_dir"}" ]; do
+            try_label=${try_label%%"$try_dir"*}${try_label#*"$try_dir"}
+        done
+        printf "%s: %s\n" "$try_label" "$(try $try_input $try_opts $try_output)"
+    done
+}
+
+# Encrypt the first bytes of a file as in SAMPLE-AES, which no muxer writes, and
+# compare the packets of an HLS playlist of it with the source.
+# Usage: sample_aes source bytes mux_options "offset size count distance"...
+# with one argument per frame, for the parts to encrypt.
+sample_aes(){
+    output_dir || return
+    segment=encrypted.${1##*.}
+    dd if="$1" of="$filesdir/plain" bs="$2" count=1 2>/dev/null &&
+        cp "$filesdir/plain" "$filesdir/$segment" || return
+    mux_opts=$3
+    shift 3
+
+    for frame in "$@"; do
+        set -- $frame
+        n=0
+        while [ $n -lt $3 ]; do
+            dd if="$filesdir/plain" bs=1 skip=$(($1 + n * $4)) count=$2 2>/dev/null || return
+            n=$((n + 1))
+        done > "$filesdir/clear"
+        ffmpeg -f data -i "$target_dir/clear" -map 0 -c copy -f data \
+            -encryption_key 30313233343536373839616263646566 \
+            -encryption_iv 000102030405060708090a0b0c0d0e0f -y "crypto:$target_dir/cipher" || return
+        n=0
+        while [ $n -lt $3 ]; do
+            dd if="$filesdir/cipher" bs=1 skip=$((n * $2)) count=$2 2>/dev/null |
+                dd of="$filesdir/$segment" bs=1 seek=$(($1 + n * $4)) conv=notrunc 2>/dev/null || return
+            n=$((n + 1))
+        done
+    done
+
+    if [ -n "$mux_opts" ]; then
+        ffmpeg -i "$target_dir/plain" -c copy $mux_opts "$target_dir/plain.ts" &&
+            ffmpeg -i "$target_dir/$segment" -c copy $mux_opts "$target_dir/encrypted.ts" &&
+            mv "$filesdir/plain.ts" "$filesdir/plain" || return
+        segment=encrypted.ts
+    fi
+
+    printf "0123456789abcdef" > "$filesdir/key"
+    {
+        printf "%s\n" "#EXTM3U" "#EXT-X-TARGETDURATION:1" \
+            "#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"key\",IV=0x000102030405060708090a0b0c0d0e0f"
+        # the demuxer reads ahead, so the segment is repeated
+        n=0
+        while [ $n -lt 40 ]; do
+            printf "%s\n" "#EXTINF:1," $segment
+            n=$((n + 1))
+        done
+        echo "#EXT-X-ENDLIST"
+    } > "$filesdir/list.m3u8"
+    same_packets "-i $target_dir/plain -frames:0 2" \
+        "-allowed_extensions ALL -i $target_dir/list.m3u8 -frames:0 2"
+}
+
 # Disable globbing: command arguments may contain globbing characters and
 # must be kept verbatim
 set -f
@@ -1071,6 +1190,7 @@ if test $err = 0; then
     if test $keep -lt 2; then
         set +f
         rm -f "$outfile" "$errfile" "$cmpfile" $cleanfiles
+        test -z "$cleandir" || rm -rf "$cleandir"
     fi
 elif test $gen = "no"; then
     echo "Test $test failed. Look at $errfile for details."

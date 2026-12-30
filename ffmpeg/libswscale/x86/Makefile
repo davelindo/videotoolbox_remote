@@ -14,6 +14,7 @@ X86ASM-OBJS                     += x86/input.o                          \
                                    x86/output.o                         \
                                    x86/scale.o                          \
                                    x86/scale_avx2.o                          \
+                                   x86/scale_avx512.o                        \
                                    x86/range_convert.o                  \
                                    x86/rgb_2_rgb.o                      \
                                    x86/yuv_2_rgb.o                      \
@@ -25,3 +26,6 @@ X86ASM-OBJS                     += x86/ops_common.o                     \
                                    x86/ops_float.o                      \
                                    x86/ops.o
 endif
+
+$(SUBDIR)x86/ops_common.o $(SUBDIR)x86/ops_int.o $(SUBDIR)x86/ops_float.o: \
+    $(SUBDIR)x86/uops_macros.asm

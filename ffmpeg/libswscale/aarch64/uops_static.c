@@ -246,40 +246,60 @@ static void asmgen_setup_clear(SwsAArch64Context *s, const SwsAArch64UOpImplPara
     }
 }
 
-static void asmgen_setup_add(SwsAArch64Context *s, const SwsAArch64UOpImplParams *p,
-                             SwsAArch64UOpRegs *regs)
+static void asmgen_setup_vec4(SwsAArch64Context *s, const SwsAArch64UOpImplParams *p,
+                              SwsAArch64UOpRegs *regs, const char *name)
 {
     RasmContext *r = s->rctx;
     RasmOp *vk = regs->vk;
 
-    RasmOp add_vec = regs->vt[0];
-    i_ldr(r, v_q(add_vec), IMPL_PRIV(s));                           CMT("v128 add_vec = impl->priv.v128;");
-    asmgen_set_load_cont_node(s);
-    LOOP_MASK(p, i) { i_dup(r, vk[i], a64op_elem(add_vec, i));      CMTF("v128 vadd%u = add_vec[%u];", i, i); }
+    /* Load priv data. */
+    int count = ff_sws_vec4_count(&p->par.vec4, p->mask);
+    if (count) {
+        RasmOp priv_data = regs->vt[0];
+        i_ldr(r, v_q(priv_data), IMPL_PRIV(s));                     CMTF("v128 %s_vec = impl->priv.v128;", name);
+        asmgen_set_load_cont_node(s);
+        for (int i = 0; i < count; i++) {
+            i_dup(r, vk[i], a64op_elem(priv_data, i));              CMTF("v%s[%u] = %s_vec[%u];", name, i, name, i);
+        }
+    }
+
+    /* Load zero vector. */
+    RasmOp vzero = { 0 };
+    bool use_zero = false;
+    LOOP_MASK(p, i) { use_zero |= p->par.vec4.indices[i] < 0; }
+    if (use_zero) {
+        vzero = vk[count];
+        i_movi(r, vzero, IMM(0));                                   CMT("v_0 = 0;");
+    }
+
+    /* Update vk for asmgen. */
+    RasmOp orig_vk[4];
+    memcpy(orig_vk, vk, sizeof(orig_vk));
+    LOOP_MASK(p, i) {
+        if (p->par.vec4.indices[i] < 0) {
+            vk[i] = vzero;
+        } else {
+            vk[i] = orig_vk[p->par.vec4.indices[i]];
+        }
+    }
+}
+
+static void asmgen_setup_add(SwsAArch64Context *s, const SwsAArch64UOpImplParams *p,
+                             SwsAArch64UOpRegs *regs)
+{
+    asmgen_setup_vec4(s, p, regs, "add");
 }
 
 static void asmgen_setup_min(SwsAArch64Context *s, const SwsAArch64UOpImplParams *p,
                              SwsAArch64UOpRegs *regs)
 {
-    RasmContext *r = s->rctx;
-    RasmOp *vk = regs->vk;
-
-    RasmOp min_vec = regs->vt[0];
-    i_ldr(r, v_q(min_vec), IMPL_PRIV(s));                           CMT("v128 min_vec = impl->priv.v128;");
-    asmgen_set_load_cont_node(s);
-    LOOP_MASK(p, i) { i_dup(r, vk[i], a64op_elem(min_vec, i));      CMTF("v128 vmin%u = min_vec[%u];", i, i); }
+    asmgen_setup_vec4(s, p, regs, "min");
 }
 
 static void asmgen_setup_max(SwsAArch64Context *s, const SwsAArch64UOpImplParams *p,
                              SwsAArch64UOpRegs *regs)
 {
-    RasmContext *r = s->rctx;
-    RasmOp *vk = regs->vk;
-
-    RasmOp max_vec = regs->vt[0];
-    i_ldr(r, v_q(max_vec), IMPL_PRIV(s));                           CMT("v128 max_vec = impl->priv.v128;");
-    asmgen_set_load_cont_node(s);
-    LOOP_MASK(p, i) { i_dup(r, vk[i], a64op_elem(max_vec, i));      CMTF("v128 vmax%u = max_vec[%u];", i, i); }
+    asmgen_setup_vec4(s, p, regs, "max");
 }
 
 static void asmgen_setup_scale(SwsAArch64Context *s, const SwsAArch64UOpImplParams *p,
@@ -317,7 +337,12 @@ static void asmgen_setup_linear(SwsAArch64Context *s, const SwsAArch64UOpImplPar
     }
     i_add(r, ptr, s->impl, IMM(offsetof_impl_priv));        CMT("v128 *vcoeff_ptr = &impl->priv;");
     asmgen_set_load_cont_node(s);
-    i_ld1(r, coeff_veclist, a64op_base(ptr));               CMT("coeff_veclist = *vcoeff_ptr;");
+    i_ld1(r, coeff_veclist, a64op_base(ptr));
+    if (num_vregs == 1) {
+        CMT("vcoeff[0] = *vcoeff_ptr;");
+    } else {
+        CMTF("vcoeff[0..%u] = *vcoeff_ptr;", num_vregs - 1);
+    }
 
     /**
      * Integer mul/mla by element does not exist for 8-bit elements, and

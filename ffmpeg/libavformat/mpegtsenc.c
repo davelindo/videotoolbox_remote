@@ -297,7 +297,7 @@ static void mpegts_write_pat(AVFormatContext *s)
     q = data;
     if (ts->flags & MPEGTS_FLAG_NIT) {
         put16(&q, 0x0000);
-        put16(&q, NIT_PID);
+        put16(&q, 0xe000 | NIT_PID);
     }
     for (i = 0; i < ts->nb_services; i++) {
         service = ts->services[i];
@@ -506,9 +506,24 @@ static int get_m2ts_stream_type(AVFormatContext *s, AVStream *st)
         stream_type = STREAM_TYPE_BLURAY_AUDIO_AC3;
         break;
     case AV_CODEC_ID_DTS:
-        stream_type = (st->codecpar->ch_layout.nb_channels > 6) ?
-                        STREAM_TYPE_BLURAY_AUDIO_DTS_HD :
-                        STREAM_TYPE_BLURAY_AUDIO_DTS;
+        switch (st->codecpar->profile) {
+        case AV_PROFILE_DTS_HD_MA:
+        case AV_PROFILE_DTS_HD_MA_X:
+        case AV_PROFILE_DTS_HD_MA_X_IMAX:
+            stream_type = STREAM_TYPE_BLURAY_AUDIO_DTS_HD_MASTER;
+            break;
+        case AV_PROFILE_DTS_HD_HRA:
+            stream_type = STREAM_TYPE_BLURAY_AUDIO_DTS_HD;
+            break;
+        case AV_PROFILE_UNKNOWN:
+            stream_type = (st->codecpar->ch_layout.nb_channels > 6) ?
+                            STREAM_TYPE_BLURAY_AUDIO_DTS_HD :
+                            STREAM_TYPE_BLURAY_AUDIO_DTS;
+            break;
+        default:
+            stream_type = STREAM_TYPE_BLURAY_AUDIO_DTS;
+            break;
+        }
         break;
     case AV_CODEC_ID_TRUEHD:
         stream_type = STREAM_TYPE_BLURAY_AUDIO_TRUEHD;
@@ -731,7 +746,7 @@ static int mpegts_write_pmt(AVFormatContext *s, MpegTSService *service)
                 len_ptr  = q++;
                 *len_ptr = 0;
 
-                for (p = next = language; next && *len_ptr < 255 / 4 * 4; p = next + 1) {
+                for (p = language; p && *len_ptr < 255 / 4 * 4; p = next ? next + 1 : NULL) {
                     if (q - data > SECTION_LENGTH - 4) {
                         err = 1;
                         break;
@@ -1055,7 +1070,7 @@ static void write_packet(AVFormatContext *s, const uint8_t *packet)
     MpegTSWrite *ts = s->priv_data;
     if (ts->m2ts_mode) {
         int64_t pcr = get_pcr(s->priv_data);
-        uint32_t tp_extra_header = pcr % 0x3fffffff;
+        uint32_t tp_extra_header = pcr & 0x3fffffff;
         tp_extra_header = AV_RB32(&tp_extra_header);
         avio_write(s->pb, (unsigned char *) &tp_extra_header,
                    sizeof(tp_extra_header));
@@ -1493,7 +1508,12 @@ static void retransmit_si_info(AVFormatContext *s, int force_pat, int force_sdt,
 
 static int write_pcr_bits(uint8_t *buf, int64_t pcr)
 {
-    int64_t pcr_low = pcr % SYSTEM_CLOCK_FREQUENCY_DIVISOR, pcr_high = pcr / SYSTEM_CLOCK_FREQUENCY_DIVISOR;
+    const int64_t wrap = (INT64_C(1) << 33) * SYSTEM_CLOCK_FREQUENCY_DIVISOR;
+    int64_t pcr_low, pcr_high;
+
+    pcr      = (pcr % wrap + wrap) % wrap;
+    pcr_low  = pcr % SYSTEM_CLOCK_FREQUENCY_DIVISOR;
+    pcr_high = pcr / SYSTEM_CLOCK_FREQUENCY_DIVISOR;
 
     *buf++ = pcr_high >> 25;
     *buf++ = pcr_high >> 17;
@@ -1522,9 +1542,8 @@ static void mpegts_insert_null_packet(AVFormatContext *s)
 
 /* Write a single transport stream packet with a PCR and no payload */
 static void mpegts_insert_pcr_only_pid(AVFormatContext *s, int pid, int cc,
-                                       int discontinuity)
+                                       int discontinuity, int64_t pcr)
 {
-    MpegTSWrite *ts = s->priv_data;
     uint8_t *q;
     uint8_t buf[TS_PACKET_SIZE];
 
@@ -1540,7 +1559,7 @@ static void mpegts_insert_pcr_only_pid(AVFormatContext *s, int pid, int cc,
         q[-1] |= 0x80;
 
     /* PCR coded into 6 bytes */
-    q += write_pcr_bits(q, get_pcr(ts));
+    q += write_pcr_bits(q, pcr);
 
     /* stuffing bytes */
     memset(q, STUFFING_BYTE, TS_PACKET_SIZE - (q - buf));
@@ -1550,7 +1569,8 @@ static void mpegts_insert_pcr_only_pid(AVFormatContext *s, int pid, int cc,
 static void mpegts_insert_pcr_only(AVFormatContext *s, AVStream *st)
 {
     MpegTSWriteStream *ts_st = st->priv_data;
-    mpegts_insert_pcr_only_pid(s, ts_st->pid, ts_st->cc, ts_st->discontinuity);
+    mpegts_insert_pcr_only_pid(s, ts_st->pid, ts_st->cc, ts_st->discontinuity,
+                               get_pcr(s->priv_data));
     ts_st->discontinuity = 0;
 }
 
@@ -1686,7 +1706,7 @@ static void mpegts_write_pes(AVFormatContext *s, AVStream *st,
                 /* Dedicated PCR PID: send adaptation-only packets on that PID */
                 if (pcr - ts->pcr_stream_last_pcr >= ts->pcr_stream_pcr_period) {
                     ts->pcr_stream_last_pcr = FFMAX(pcr - ts->pcr_stream_pcr_period, ts->pcr_stream_last_pcr + ts->pcr_stream_pcr_period);
-                    mpegts_insert_pcr_only_pid(s, ts->pcr_pid, 0, 0);
+                    mpegts_insert_pcr_only_pid(s, ts->pcr_pid, 0, 0, pcr);
                     pcr = get_pcr(ts);
                 }
                 ts->next_pcr = ts->pcr_stream_last_pcr + ts->pcr_stream_pcr_period;
@@ -1719,7 +1739,7 @@ static void mpegts_write_pes(AVFormatContext *s, AVStream *st,
                     int64_t cur_pcr = get_pcr(ts);
                     if (cur_pcr - ts->pcr_stream_last_pcr >= ts->pcr_stream_pcr_period) {
                         ts->pcr_stream_last_pcr = FFMAX(cur_pcr - ts->pcr_stream_pcr_period, ts->pcr_stream_last_pcr + ts->pcr_stream_pcr_period);
-                        mpegts_insert_pcr_only_pid(s, ts->pcr_pid, 0, 0);
+                        mpegts_insert_pcr_only_pid(s, ts->pcr_pid, 0, 0, cur_pcr);
                     } else {
                         mpegts_insert_null_packet(s);
                     }
@@ -1735,7 +1755,7 @@ static void mpegts_write_pes(AVFormatContext *s, AVStream *st,
             /* VBR mode with dedicated PCR PID */
             if (pcr - ts->pcr_stream_last_pcr >= ts->pcr_stream_pcr_period && is_start) {
                 ts->pcr_stream_last_pcr = FFMAX(pcr - ts->pcr_stream_pcr_period, ts->pcr_stream_last_pcr + ts->pcr_stream_pcr_period);
-                mpegts_insert_pcr_only_pid(s, ts->pcr_pid, 0, 0);
+                mpegts_insert_pcr_only_pid(s, ts->pcr_pid, 0, 0, pcr);
             }
         } else if (ts_st->pcr_period && pcr != AV_NOPTS_VALUE) {
             if (pcr - ts_st->last_pcr >= ts_st->pcr_period && is_start) {

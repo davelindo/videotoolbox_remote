@@ -193,6 +193,7 @@ OBJS-$(CONFIG_ANULLSINK_FILTER)              += asink_anullsink.o
 
 # video filters
 OBJS-$(CONFIG_ADDROI_FILTER)                 += vf_addroi.o
+OBJS-$(CONFIG_ALPHABLEED_FILTER)             += vf_alphableed.o
 OBJS-$(CONFIG_ALPHAEXTRACT_FILTER)           += vf_extractplanes.o
 OBJS-$(CONFIG_ALPHAMERGE_FILTER)             += vf_alphamerge.o framesync.o
 OBJS-$(CONFIG_AMPLIFY_FILTER)                += vf_amplify.o
@@ -695,6 +696,7 @@ TESTPROGS = drawutils filtfmts formats integral
 
 TESTPROGS-$(CONFIG_AMIX_FILTER)   += amix
 TESTPROGS-$(CONFIG_DRAWVG_FILTER) += drawvg
+TESTPROGS-$(CONFIG_TMEDIAN_FILTER) += tmedian
 
 TOOLS-$(CONFIG_LIBZMQ) += zmqsend
 

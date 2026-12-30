@@ -24,6 +24,8 @@
 #ifndef AVCODEC_VVC_DEC_H
 #define AVCODEC_VVC_DEC_H
 
+#include <assert.h>
+
 #include "libavcodec/videodsp.h"
 #include "libavcodec/vvc.h"
 #include "libavcodec/h274.h"
@@ -122,6 +124,21 @@ typedef struct SliceContext {
     void *ref;                      ///< RefStruct reference, backing slice data
 } SliceContext;
 
+typedef union VVCCUFlags {
+    uint8_t value;
+    struct {
+        uint8_t subblock         : 1;
+        uint8_t skip             : 1;
+        uint8_t ciip             : 1;
+        uint8_t bdpcm_luma       : 1;
+        uint8_t bdpcm_chroma     : 1;
+        uint8_t reserved         : 1;
+        uint8_t motion_model_idc : 2;
+    };
+} VVCCUFlags;
+
+static_assert(sizeof(VVCCUFlags) == 1, "CU flags must fit in one byte");
+
 typedef struct VVCFrameContext {
     void *log_ctx;
 
@@ -161,37 +178,29 @@ typedef struct VVCFrameContext {
         int16_t *slice_idx;
 
         DBParams  *deblock;
+        struct VVCDeblockGroup *db_groups;
         struct SAOParams *sao;
         struct ALFParams *alf;
 
-        int     *cb_pos_x[2];                           ///< CbPosX[][][]
-        int     *cb_pos_y[2];                           ///< CbPosY[][][]
         uint8_t *cb_width[2];                           ///< CbWidth[][][]
         uint8_t *cb_height[2];                          ///< CbHeight[][][]
         uint8_t *cqt_depth[2];                          ///< CqtDepth[][][]
         int8_t  *qp[VVC_MAX_SAMPLE_ARRAYS];
 
-        uint8_t *skip;                                  ///< CuSkipFlag[][]
         uint8_t *ispmf;                                 ///< intra_sub_partitions_mode_flag
         uint8_t *msm[2];                                ///< MttSplitMode[][][] in 32 pixels
         uint8_t *imf;                                   ///< IntraMipFlag[][], intra_mip_transposed_flag[][], intra_mip_mode[][]
         uint8_t *ipm;                                   ///< IntraPredModeY[][]
         uint8_t *cpm[2];                                ///< CuPredMode[][][]
-        uint8_t *msf;                                   ///< MergeSubblockFlag[][]
-        uint8_t *iaf;                                   ///< InterAffineFlag[][]
-        uint8_t *mmi;                                   ///< MotionModelIdc[][]
-        struct Mv      *cp_mv[2];                       ///< CpMvLX[][][][MAX_CONTROL_POINTS];
-        struct MvField *mvf;                            ///< MvDmvrL0, MvDmvrL1
+        VVCCUFlags *cu_flags;
+        struct VVCAffineCP *cp_mv;                      ///< right edge of each CTU
+        uint16_t *mvf_idx;
 
-        uint8_t *tu_coded_flag[VVC_MAX_SAMPLE_ARRAYS];  ///< tu_y_coded_flag[][],  tu_cb_coded_flag[][],  tu_cr_coded_flag[][]
-        uint8_t *tu_joint_cbcr_residual_flag;           ///< tu_joint_cbcr_residual_flag[][]
-        uint8_t *tb_width[2];
-        uint8_t *tb_height[2];
-        uint8_t *pcmf[2];
+        uint8_t *tu_filter_flags;                       ///< luma followed by chroma
 
-        uint8_t *bs[2][VVC_MAX_SAMPLE_ARRAYS];          ///< horizontal, vertical boundary filtering strength
-        uint8_t *max_len_p[2];                          ///< horizontal, vertical maxFilterLengthPs for luma
-        uint8_t *max_len_q[2];                          ///< horizontal, vertical maxFilterLengthQs for luma
+        uint8_t *bs;                                    ///< boundary strengths by CTU
+        int bs_size;
+        int bs_offset[2][VVC_MAX_SAMPLE_ARRAYS];
 
         uint8_t *sao_pixel_buffer_h[VVC_MAX_SAMPLE_ARRAYS];
         uint8_t *sao_pixel_buffer_v[VVC_MAX_SAMPLE_ARRAYS];
@@ -204,7 +213,7 @@ typedef struct VVCFrameContext {
 
         uint8_t *ibc_vir_buf[VVC_MAX_SAMPLE_ARRAYS];    ///< IbcVirBuf[]
 
-        //used in arrays_init only
+        // Allocated table dimensions
         struct {
             int ctu_count;
             int ctu_size;

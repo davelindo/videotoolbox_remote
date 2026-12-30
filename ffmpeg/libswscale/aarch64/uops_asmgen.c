@@ -754,6 +754,19 @@ static void asmgen_uop_expand(SwsAArch64Context *s, const SwsAArch64UOpImplParam
 }
 
 /*********************************************************************/
+static const char *vec4_name(const SwsAArch64UOpImplParams *p, char buf[16],
+                             const char *name, int n)
+{
+    if (p->par.vec4.indices[n] < 0) {
+        snprintf(buf, sizeof(char[16]), "v_0");
+    } else {
+        snprintf(buf, sizeof(char[16]), "v%s[%u]", name, p->par.vec4.indices[n]);
+    }
+    return buf;
+}
+#define VEC4_NAME(p, name, n) vec4_name(p, (char[16]){ 0 }, name, n)
+
+/*********************************************************************/
 /* SWS_UOP_ADD: add vec4 to masked components */
 
 static void asmgen_uop_add(SwsAArch64Context *s, const SwsAArch64UOpImplParams *p,
@@ -768,8 +781,8 @@ static void asmgen_uop_add(SwsAArch64Context *s, const SwsAArch64UOpImplParams *
 
     av_assert0(p->type == SWS_PIXEL_F32);
 
-    LOOP_MASK      (p, i) { i_fadd(r, dl[i], sl[i], vk[i]);         CMTF("vl[%u] += vadd%u;", i, i); }
-    LOOP_MASK_VH(s, p, i) { i_fadd(r, dh[i], sh[i], vk[i]);         CMTF("vh[%u] += vadd%u;", i, i); }
+    LOOP_MASK      (p, i) { i_fadd(r, dl[i], sl[i], vk[i]);         CMTF("vl[%u] += %s;", i, VEC4_NAME(p, "add", i)); }
+    LOOP_MASK_VH(s, p, i) { i_fadd(r, dh[i], sh[i], vk[i]);         CMTF("vh[%u] += %s;", i, VEC4_NAME(p, "add", i)); }
 }
 
 /*********************************************************************/
@@ -786,11 +799,11 @@ static void asmgen_uop_min(SwsAArch64Context *s, const SwsAArch64UOpImplParams *
     RasmOp *vk = regs->vk;
 
     if (p->type == SWS_PIXEL_F32) {
-        LOOP_MASK      (p, i) { i_fmin(r, dl[i], sl[i], vk[i]);     CMTF("vl[%u] = min(vl[%u], vmin%u);", i, i, i); }
-        LOOP_MASK_VH(s, p, i) { i_fmin(r, dh[i], sh[i], vk[i]);     CMTF("vh[%u] = min(vh[%u], vmin%u);", i, i, i); }
+        LOOP_MASK      (p, i) { i_fmin(r, dl[i], sl[i], vk[i]);     CMTF("vl[%u] = min(vl[%u], %s);", i, i, VEC4_NAME(p, "min", i)); }
+        LOOP_MASK_VH(s, p, i) { i_fmin(r, dh[i], sh[i], vk[i]);     CMTF("vh[%u] = min(vh[%u], %s);", i, i, VEC4_NAME(p, "min", i)); }
     } else {
-        LOOP_MASK      (p, i) { i_umin(r, dl[i], sl[i], vk[i]);     CMTF("vl[%u] = min(vl[%u], vmin%u);", i, i, i); }
-        LOOP_MASK_VH(s, p, i) { i_umin(r, dh[i], sh[i], vk[i]);     CMTF("vh[%u] = min(vh[%u], vmin%u);", i, i, i); }
+        LOOP_MASK      (p, i) { i_umin(r, dl[i], sl[i], vk[i]);     CMTF("vl[%u] = min(vl[%u], %s);", i, i, VEC4_NAME(p, "min", i)); }
+        LOOP_MASK_VH(s, p, i) { i_umin(r, dh[i], sh[i], vk[i]);     CMTF("vh[%u] = min(vh[%u], %s);", i, i, VEC4_NAME(p, "min", i)); }
     }
 }
 
@@ -808,11 +821,11 @@ static void asmgen_uop_max(SwsAArch64Context *s, const SwsAArch64UOpImplParams *
     RasmOp *vk = regs->vk;
 
     if (p->type == SWS_PIXEL_F32) {
-        LOOP_MASK      (p, i) { i_fmax(r, dl[i], sl[i], vk[i]);     CMTF("vl[%u] = max(vl[%u], vmax%u);", i, i, i); }
-        LOOP_MASK_VH(s, p, i) { i_fmax(r, dh[i], sh[i], vk[i]);     CMTF("vh[%u] = max(vh[%u], vmax%u);", i, i, i); }
+        LOOP_MASK      (p, i) { i_fmax(r, dl[i], sl[i], vk[i]);     CMTF("vl[%u] = max(vl[%u], %s);", i, i, VEC4_NAME(p, "max", i)); }
+        LOOP_MASK_VH(s, p, i) { i_fmax(r, dh[i], sh[i], vk[i]);     CMTF("vh[%u] = max(vh[%u], %s);", i, i, VEC4_NAME(p, "max", i)); }
     } else {
-        LOOP_MASK      (p, i) { i_umax(r, dl[i], sl[i], vk[i]);     CMTF("vl[%u] = max(vl[%u], vmax%u);", i, i, i); }
-        LOOP_MASK_VH(s, p, i) { i_umax(r, dh[i], sh[i], vk[i]);     CMTF("vh[%u] = max(vh[%u], vmax%u);", i, i, i); }
+        LOOP_MASK      (p, i) { i_umax(r, dl[i], sl[i], vk[i]);     CMTF("vl[%u] = max(vl[%u], %s);", i, i, VEC4_NAME(p, "max", i)); }
+        LOOP_MASK_VH(s, p, i) { i_umax(r, dh[i], sh[i], vk[i]);     CMTF("vh[%u] = max(vh[%u], %s);", i, i, VEC4_NAME(p, "max", i)); }
     }
 }
 
@@ -879,20 +892,20 @@ static void linear_pass(SwsAArch64Context *s, const SwsAArch64UOpImplParams *p,
                 if (p->par.lin.one & SWS_MASK(i, src_j)) {
                     i_mov16b(r, dx[i], vsrc);           CMTF("v%c[%u]  = vsrc%c[%u];", cvh, i, cvh, src_j);
                 } else if (p->type == SWS_PIXEL_F32) {
-                    i_fmul  (r, dx[i], vsrc, vcoeff);   CMTF("v%c[%u]  = vsrc%c[%u] * coeff[%u][%u];", cvh, i, cvh, src_j, i, src_j);
+                    i_fmul  (r, dx[i], vsrc, vcoeff);   CMTF("v%c[%u]  = vsrc%c[%u] * vcoeff[%u][%u];", cvh, i, cvh, src_j, i, src_j);
                 } else {
-                    i_mul   (r, dx[i], vsrc, vcoeff);   CMTF("v%c[%u]  = vsrc%c[%u] * coeff[%u][%u];", cvh, i, cvh, src_j, i, src_j);
+                    i_mul   (r, dx[i], vsrc, vcoeff);   CMTF("v%c[%u]  = vsrc%c[%u] * vcoeff[%u][%u];", cvh, i, cvh, src_j, i, src_j);
                 }
             } else if (p->type != SWS_PIXEL_F32) {
                 /* Integer multiply-accumulate is always exact. */
-                i_mla (r, dx[i], vsrc, vcoeff);         CMTF("v%c[%u] += vsrc%c[%u] * coeff[%u][%u];", cvh, i, cvh, src_j, i, src_j);
+                i_mla (r, dx[i], vsrc, vcoeff);         CMTF("v%c[%u] += vsrc%c[%u] * vcoeff[%u][%u];", cvh, i, cvh, src_j, i, src_j);
             } else if (p->fma) {
                 /**
                  * Most modern aarch64 cores have a fastpath for sequences
                  * of fmla instructions. This means that even if the coefficient
                  * is 1, it is still faster to use fmla by 1 instead of fadd.
                  */
-                i_fmla(r, dx[i], vsrc, vcoeff);         CMTF("v%c[%u] += vsrc%c[%u] * coeff[%u][%u];", cvh, i, cvh, src_j, i, src_j);
+                i_fmla(r, dx[i], vsrc, vcoeff);         CMTF("v%c[%u] += vsrc%c[%u] * vcoeff[%u][%u];", cvh, i, cvh, src_j, i, src_j);
             } else {
                 /**
                  * Split the multiply-accumulate into fmul+fadd. All
@@ -903,7 +916,7 @@ static void linear_pass(SwsAArch64Context *s, const SwsAArch64UOpImplParams *p,
                  */
                 if (!(p->par.lin.one & SWS_MASK(i, src_j))) {
                     pre_mul = rasm_set_current_node(r, pre_mul);
-                    i_fmul(r, vtmp[src_j], vsrc, vcoeff);   CMTF("vtmp[%u] = vsrc%c[%u] * coeff[%u][%u];", src_j, cvh, src_j, i, src_j);
+                    i_fmul(r, vtmp[src_j], vsrc, vcoeff);   CMTF("vtmp[%u] = vsrc%c[%u] * vcoeff[%u][%u];", src_j, cvh, src_j, i, src_j);
                     pre_mul = rasm_set_current_node(r, pre_mul);
                     i_fadd(r, dx[i], dx[i], vtmp[src_j]);   CMTF("v%c[%u] += vtmp[%u];", cvh, i, src_j);
                 } else {
@@ -1052,12 +1065,12 @@ static void asmgen_uop_dither(SwsAArch64Context *s, const SwsAArch64UOpImplParam
         if (do_load) {
             RasmOp dither_vlq = v_q(dither_vl);
             RasmOp dither_vhq = v_q(dither_vh);
-            i_ldp (r, dither_vlq, dither_vhq, a64op_base(ptr)); CMT("{ ditherl, ditherh } = *ptr;");
+            i_ldp (r, dither_vlq, dither_vhq, a64op_base(ptr)); CMT("vdither[0..1] = *ptr;");
         }
 
-        i_fadd    (r, dl[i], sl[i], dither_vl);             CMTF("vl[%u] += vditherl;", i);
+        i_fadd    (r, dl[i], sl[i], dither_vl);             CMTF("vl[%u] += vdither[0];", i);
         if (s->use_vh) {
-            i_fadd(r, dh[i], sh[i], dither_vh);             CMTF("vh[%u] += vditherh;", i);
+            i_fadd(r, dh[i], sh[i], dither_vh);             CMTF("vh[%u] += vdither[1];", i);
         }
         sl = dl;
         sh = dh;
