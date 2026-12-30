@@ -45,6 +45,11 @@
 
 struct MOVTrack;
 
+typedef enum {
+    MOV_ENC_CENC_VERSION_1 = 1,
+    MOV_ENC_CENC_VERSION_3 = 3,
+} MOVEncryptionVersion;
+
 typedef struct TileGroupInfo {
     uint32_t encrypted_bytes;
     uint32_t clear_bytes;
@@ -67,6 +72,8 @@ typedef struct WriteInfo {
 typedef struct {
     void *log_ctx;
 
+    MOVEncryptionVersion spec_version;
+    int use_saiz_versions;
     struct AVAESCTR* aes_ctr;
     struct AVAES* aes_cbc;
     uint8_t iv_cbc[CBCS_IV_SIZE];
@@ -88,8 +95,8 @@ typedef struct {
     uint16_t subsample_count;
     size_t auxiliary_info_subsample_start;
     size_t total_auxiliary_info_subsample_start;
-    uint8_t* auxiliary_info_sizes;
-    uint8_t* total_auxiliary_info_sizes;
+    void* auxiliary_info_sizes;
+    void* total_auxiliary_info_sizes;
     size_t  auxiliary_info_sizes_alloc_size;
     size_t  total_auxiliary_info_sizes_alloc_size;
 
@@ -134,7 +141,7 @@ typedef struct {
 int ff_mov_cenc_init(MOVMuxCencContext* ctx, char* encryption_scheme, uint8_t* encryption_key, uint8_t* encryption_iv, int use_subsamples,
                      enum AVCodecID codec_id, int bitexact,  int total_info_needed, void *log_ctx);
 
-int ff_mov_cbcs_set_extradata(MOVMuxCencContext* ctx, enum AVMediaType codec_type, const AVCodecParameters* par);
+int ff_mov_cenc_set_extradata(MOVMuxCencContext* ctx, enum AVMediaType codec_type, const AVCodecParameters* par);
 
 /**
  * Free a CENC context
@@ -147,15 +154,23 @@ void ff_mov_cenc_free(MOVMuxCencContext* ctx);
 int ff_mov_cenc_write_packet(MOVMuxCencContext* ctx, AVIOContext *pb, const uint8_t *buf_in, int size);
 
 /**
- * Parse AVC NAL units from annex B format, the nal size and type are written in the clear while the body is encrypted
+ * Parse AVC/HEVC NAL units from annex B format.
+ * For H.264 and HEVC and cenc-v1 as encryption_version, the length prefix and type are written in the clear while the body is encrypted.
+ * For H.264 and HEVC and cenc-v3 as encryption_version, the length prefix, the NAL headers, the non VCL units, and the slice headers are written in the clear while the rest of the slices are encrypted.
+ * @return A negative AVERROR on failure, or the
+ *         number of bytes written on success.
  */
-int ff_mov_cenc_avc_parse_nal_units(MOVMuxCencContext* ctx, AVIOContext *pb, AVPacket *avpkt, int filter_ps);
+int ff_mov_cenc_parse_nal_units(MOVMuxCencContext* ctx, AVIOContext *pb, AVPacket *avpkt, int filter_ps);
 
 /**
  * Write units that are in MP4 format.
- * For h264 and hevc, the nal size and type are written in the clear while the body is encrypted.
+ * For H.264 and HEVC and cenc-v1 as encryption_version, the nal size and type are written in the clear while the body is encrypted.
+ * For H.264 and HEVC and cenc-v3 as encryption_version, the nal size, the NAL headers, the non VCL units and the slice headers are written in the clear too while the rest of the slices are encrypted.
  * For AV1, only the decode_tile should be encrypted while everything else is in the clear.
- * For VP9, the uncompressed header are written in the clear while the remaining data is encrypted.
+ * For VP9, the uncompressed header are written in the clear in addition to necessary frame data to ensure block alignment while the remaining data is encrypted.
+ * @return A negative AVERROR on failure. On success, the cenc-v1 version returns
+ *         zero after writing the entire packet. The cenc-v3 version returns the
+ *         number of bytes written, or zero if no sample was emitted.
  */
 int ff_mov_cenc_write_units(MOVMuxCencContext* ctx, int nal_length_size,
     AVIOContext *pb, AVPacket *avpkt);

@@ -712,6 +712,14 @@ FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FORMAT SPLIT DCTDNOIZ HSTACK CROP) +
 FATE_FILTER_VSYNTH_PGMYUV-$(CONFIG_TELECINE_FILTER) += fate-filter-telecine
 fate-filter-telecine: CMD = framecrc -c:v pgmyuv -i $(SRC) -vf telecine
 
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 TMEDIAN) += fate-filter-tmedian fate-filter-tmedian-enable
+fate-filter-tmedian:        CMD = framecrc -lavfi testsrc2=d=1:r=10,tmedian=radius=2
+fate-filter-tmedian-enable: CMD = framecrc -lavfi "testsrc2=d=1:r=10,tmedian=radius=2:enable=gte(t\,0.65)"
+
+FATE_LIBAVFILTER-$(CONFIG_TMEDIAN_FILTER) += fate-filter-tmedian-video-hint
+fate-filter-tmedian-video-hint: libavfilter/tests/tmedian$(EXESUF)
+fate-filter-tmedian-video-hint: CMD = run libavfilter/tests/tmedian$(EXESUF)
+
 # tpad needs a valid EOF timestamp from a movie without frames
 FATE_FILTER-$(call FILTERFRAMECRC, MOVIE COLOR TPAD, LAVFI_INDEV WRAPPED_AVFRAME_DECODER) += fate-filter-movie-empty
 fate-filter-movie-empty: CMD = framecrc -lavfi movie=filename=color=d=0:f=lavfi,tpad=stop_duration=0.08:color=gray
@@ -843,6 +851,26 @@ fate-filter-lut2-8to16bit: CMD = framecrc -lavfi "$(call FATE_TSRC2,yuv420p)[a];
 
 FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT TLUT2) += fate-filter-tlut2
 fate-filter-tlut2: CMD = framecrc -lavfi "$(call FATE_TSRC2,yuv420p,,0.6),tlut2=c0=(x+y)/2:c1=abs(x-y)"
+
+# inputs of different depths, the 8-bit sums get clipped
+LUT2_MIXED = nullsrc=s=64x64:r=1:d=1,format=$(1),geq=lum=$(2)[a];nullsrc=s=64x64:r=1:d=1,format=$(3),geq=lum=$(4)[b];[a][b]lut2
+FATE_FILTER-$(call FILTERFRAMECRC, NULLSRC FORMAT GEQ LUT2) += fate-filter-lut2-10-8-8bit
+FATE_FILTER-$(call FILTERFRAMECRC, NULLSRC FORMAT GEQ SCALE LUT2) += fate-filter-lut2-8-10-12bit
+fate-filter-lut2-10-8-8bit: CMD = framecrc -lavfi "$(call LUT2_MIXED,gray10,15*X+Y,gray,4*Y)=c0=floor(x/4)+y:d=8"
+fate-filter-lut2-8-10-12bit: CMD = framecrc -lavfi "$(call LUT2_MIXED,gray,4*X,gray10,15*Y+X)=c0=4*x+y:d=12,scale" -pix_fmt gray12le
+
+FATE_FILTER_LUT2_BAD = $(addprefix fate-filter-lut2-bad-, depth size)
+FATE_FILTER_FFPROBE-$(call ALLYES, FFPROBE LAVFI_INDEV WRAPPED_AVFRAME_DECODER NULLSRC_FILTER FORMAT_FILTER LUT2_FILTER) += $(FATE_FILTER_LUT2_BAD)
+$(FATE_FILTER_LUT2_BAD): CMP = grep
+fate-filter-lut2-bad-depth: REF = Unsupported output bit depth 11
+fate-filter-lut2-bad-depth: CMD = probe -f lavfi "nullsrc=s=16x16:r=1:d=1,format=gray[a];nullsrc=s=16x16:r=1:d=1,format=gray[b];[a][b]lut2=d=11"; test $$? -eq 1
+fate-filter-lut2-bad-size: REF = size 16x16.*size 16x8
+fate-filter-lut2-bad-size: CMD = probe -f lavfi "nullsrc=s=16x16:r=1:d=1,format=gray[a];nullsrc=s=16x8:r=1:d=1,format=gray[b];[a][b]lut2"; test $$? -eq 1
+
+# negated from the second frame on
+FATE_FILTER-$(call FILTERFRAMECRC, NULLSRC FORMAT GEQ SENDCMD LUT, FILE_PROTOCOL) += fate-filter-lut-command
+fate-filter-lut-command: tests/data/filtergraphs/lut-command
+fate-filter-lut-command: CMD = framecrc -/filter_complex $(TARGET_PATH)/tests/data/filtergraphs/lut-command
 
 FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT DATASCOPE) += $(addprefix fate-filter-datascope-, color-yuv420p color2-yuv420p color2-yuv444p10le dec)
 fate-filter-datascope-%: CMD = framecrc -lavfi "$(call FATE_TSRC2,$(call FATE_TARGET_WORD,5)),datascope=s=256x192:x=4:y=4:mode=$(call FATE_TARGET_WORD,4):axis=1"
@@ -1207,13 +1235,68 @@ fate-filter-lut1d-cosine-rgb24: CMD = framecrc -lavfi "$(LUT3D_RAMP),scale=flags
 FATE_FILTER-$(call FILTERFRAMECRC, NULLSRC FORMAT GEQ LUT3D) += fate-filter-lut3d-nearest-gbrp
 fate-filter-lut3d-nearest-gbrp: CMD = framecrc -lavfi "$(LUT3D_RAMP),lut3d=interp=nearest"
 
+# a wrapper may start in another directory
+LUT_DIR = $(if $(TARGET_EXEC),$(TARGET_PATH)/)tests/data/luts
+
+# the same mapping in three formats, so the checksums are equal
+# all tables in tests/luts are 0.002 too high, which keeps the results off the rounding steps
+FATE_FILTER_LUT3D_FILE = $(addprefix fate-filter-lut3d-file-, cube dat m3d)
+FATE_FILTER-$(call FILTERFRAMECRC, NULLSRC FORMAT GEQ LUT3D) += $(FATE_FILTER_LUT3D_FILE)
+$(FATE_FILTER_LUT3D_FILE): fate-filter-lut3d-file-%: tests/data/luts/gbr.%
+$(FATE_FILTER_LUT3D_FILE): CMD = framecrc -lavfi "$(LUT3D_RAMP),lut3d=$(LUT_DIR)/gbr.$(@:fate-filter-lut3d-file-%=%)"
+
+FATE_FILTER-$(call FILTERFRAMECRC, NULLSRC FORMAT GEQ LUT3D) += fate-filter-lut3d-prelut
+fate-filter-lut3d-prelut: tests/data/luts/prelut.csp
+fate-filter-lut3d-prelut: CMD = framecrc -lavfi "$(LUT3D_RAMP),lut3d=$(LUT_DIR)/prelut.csp"
+
+# six values per channel between the corners of a 2x2x2 table
+FATE_FILTER_LUT3D_INTERP = $(addprefix fate-filter-lut3d-, trilinear tetrahedral pyramid prism)
+FATE_FILTER-$(call FILTERFRAMECRC, NULLSRC FORMAT GEQ LUT3D) += $(FATE_FILTER_LUT3D_INTERP)
+$(FATE_FILTER_LUT3D_INTERP): tests/data/luts/corners.cube
+$(FATE_FILTER_LUT3D_INTERP): CMD = framecrc -lavfi "nullsrc=s=36x6:r=1:d=1,format=gbrp,geq=r=51*mod(X\,6):g=51*floor(X/6):b=51*Y,lut3d=$(LUT_DIR)/corners.cube:interp=$(@:fate-filter-lut3d-%=%)"
+
+# the channels have different sums, so swapping two of them changes the crc
+# 0+ turns a -0 from mod() into 0
+LUT_RAMP = nullsrc=s=8x32:r=1:d=1,format=$(1),geq=r=$(2)*(X+8*Y):g=$(2)*(0+mod(3*(X+8*Y)\,200)):b=$(2)*(56+mod(5*(X+8*Y)\,200)):a=$(2)*(0+mod(7*(X+8*Y)\,240))
+# fps keeps a reference, so the filter after it has to copy the frame
+FATE_FILTER_LUT3D_FORMAT = $(addprefix fate-filter-lut3d-, gbrap10le gbrp14le gbrap16le gbrapf32le argb)
+FATE_FILTER_LUT_FORMAT-$(call FILTERFRAMECRC, NULLSRC FORMAT GEQ FPS SCALE LUT3D) += $(FATE_FILTER_LUT3D_FORMAT)
+FATE_FILTER_LUT_FORMAT-$(call FILTERFRAMECRC, NULLSRC FORMAT GEQ FPS SCALE LUT1D) += $(addprefix fate-filter-lut1d-, gbrap12le gbrapf32le)
+FATE_FILTER-yes += $(FATE_FILTER_LUT_FORMAT-yes)
+$(FATE_FILTER_LUT3D_FORMAT): tests/data/luts/gbr.cube
+fate-filter-lut3d-gbrap10le: CMD = framecrc -lavfi "$(call LUT_RAMP,gbrap10,4),fps=2,lut3d=$(LUT_DIR)/gbr.cube,scale" -pix_fmt gbrap10le
+fate-filter-lut3d-gbrp14le: CMD = framecrc -lavfi "$(call LUT_RAMP,gbrp14,64),fps=2,lut3d=$(LUT_DIR)/gbr.cube,scale" -pix_fmt gbrp14le
+fate-filter-lut3d-gbrap16le: CMD = framecrc -lavfi "$(call LUT_RAMP,gbrap16,257),fps=2,lut3d=$(LUT_DIR)/gbr.cube,scale" -pix_fmt gbrap16le
+# the last bits depend on FMA, so round to 8 bits
+fate-filter-lut3d-gbrapf32le: CMD = framecrc -lavfi "$(call LUT_RAMP,gbrapf32,1/255),fps=2,lut3d=$(LUT_DIR)/gbr.cube,geq=r=floor(255*r(X\,Y)):g=floor(255*g(X\,Y)):b=floor(255*b(X\,Y)):a=alpha(X\,Y),scale" -pix_fmt gbrapf32le
+fate-filter-lut3d-argb: CMD = framecrc -lavfi "$(call LUT_RAMP,gbrap,1),scale,format=argb,fps=2,lut3d=$(LUT_DIR)/gbr.cube"
+fate-filter-lut1d-gbrap12le: tests/data/luts/curves.cube
+fate-filter-lut1d-gbrap12le: CMD = framecrc -lavfi "$(call LUT_RAMP,gbrap12,16),fps=2,lut1d=$(LUT_DIR)/curves.cube,scale" -pix_fmt gbrap12le
+fate-filter-lut1d-gbrapf32le: CMD = framecrc -lavfi "$(call LUT_RAMP,gbrapf32,1/255),fps=2,lut1d=interp=nearest,scale" -pix_fmt gbrapf32le
+
+FATE_FILTER_LUT1D_INTERP = $(addprefix fate-filter-lut1d-, cubic spline)
+FATE_FILTER-$(call FILTERFRAMECRC, NULLSRC FORMAT GEQ LUT1D) += $(FATE_FILTER_LUT1D_INTERP)
+$(FATE_FILTER_LUT1D_INTERP): tests/data/luts/curves.cube
+$(FATE_FILTER_LUT1D_INTERP): CMD = framecrc -lavfi "nullsrc=s=6x1:r=1:d=1,format=gbrp,geq=r=51*X:g=51*X:b=51*X,lut1d=$(LUT_DIR)/curves.cube:interp=$(@:fate-filter-lut1d-%=%)"
+
 # the CLUT is a 4x4x4 negative and the codes are its entries, so the output is the negated input
-FATE_FILTER_HALDCLUT-$(call FILTERFRAMECRC, NULLSRC FORMAT GEQ SCALE HALDCLUT) += $(addprefix fate-filter-haldclut-, gbrp gbrp16le)
-fate-filter-haldclut-gbrp: STEP = 85
+HALDCLUT_IN = nullsrc=s=4x4:r=1:d=1,format=$(1),geq=r=$(STEP)*X:g=$(STEP)*gte(Y\,3):b=$(STEP)*gte(X+Y\,3)
+HALDCLUT_NEGATE = nullsrc=s=8x8:r=1:d=1,format=$(1),geq=r=$(STEP)*(3-mod(X\,4)):g=$(STEP)*(3-floor(X/4)-2*mod(Y\,2)):b=$(STEP)*(3-floor(Y/2))
+FATE_FILTER_HALDCLUT-$(call FILTERFRAMECRC, NULLSRC FORMAT GEQ SCALE HALDCLUT) += $(addprefix fate-filter-haldclut-, gbrp gbrp16le gbrpf32le)
+fate-filter-haldclut-gbrp fate-filter-haldclut-argb: STEP = 85
 fate-filter-haldclut-gbrp16le: STEP = 21845
+fate-filter-haldclut-gbrpf32le: STEP = 1/3
 fate-filter-haldclut-%: FMT = $(@:fate-filter-haldclut-%=%)
-fate-filter-haldclut-%: CMD = framecrc -lavfi "nullsrc=s=4x4:r=1:d=1,format=$(call FATE_NE,$(FMT)),geq=r=$(STEP)*X:g=$(STEP)*gte(Y\,3):b=$(STEP)*gte(X+Y\,3)[a];nullsrc=s=8x8:r=1:d=1,format=$(call FATE_NE,$(FMT)),geq=r=$(STEP)*(3-mod(X\,4)):g=$(STEP)*(3-floor(X/4)-2*mod(Y\,2)):b=$(STEP)*(3-floor(Y/2))[b];[a][b]haldclut=interp=nearest,scale" -pix_fmt $(FMT)
+fate-filter-haldclut-%: CMD = framecrc -lavfi "$(call HALDCLUT_IN,$(call FATE_NE,$(FMT)))[a];$(call HALDCLUT_NEGATE,$(call FATE_NE,$(FMT)))[b];[a][b]haldclut=interp=nearest,scale" -pix_fmt $(FMT)
+# only the 8x8 square on the left of the CLUT counts
+FATE_FILTER_HALDCLUT-$(call FILTERFRAMECRC, NULLSRC FORMAT GEQ PAD SCALE HALDCLUT) += fate-filter-haldclut-argb
+fate-filter-haldclut-argb: CMD = framecrc -lavfi "$(call HALDCLUT_IN,gbrap):a=85*mod(Y\,2),scale,format=argb[a];$(call HALDCLUT_NEGATE,gbrap),pad=13:8:color=red,scale,format=argb[b];[a][b]haldclut=interp=nearest"
 FATE_FILTER-yes += $(FATE_FILTER_HALDCLUT-yes)
+
+FATE_FILTER_FFPROBE-$(call ALLYES, FFPROBE LAVFI_INDEV WRAPPED_AVFRAME_DECODER NULLSRC_FILTER FORMAT_FILTER HALDCLUT_FILTER) += fate-filter-haldclut-bad-size
+fate-filter-haldclut-bad-size: CMP = grep
+fate-filter-haldclut-bad-size: REF = Hald CLUT width does not match the level
+fate-filter-haldclut-bad-size: CMD = probe -f lavfi "nullsrc=s=4x4:r=1:d=1,format=gbrp[a];nullsrc=s=9x9:r=1:d=1,format=gbrp[b];[a][b]haldclut"; test $$? -eq 1
 
 FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FPS DECIMATE) += fate-filter-decimate
 fate-filter-decimate: CMD = framecrc -lavfi testsrc2=r=24:d=10,fps=60,decimate=5,decimate=4,decimate=3 -pix_fmt yuv420p
@@ -1452,6 +1535,10 @@ fate-filter-scalechroma: CMD = framecrc -flags bitexact -s 352x288 -pix_fmt yuv4
 FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FORMAT SCALE, SWSCALE_ALPHA) += fate-filter-scalechroma-alphablend fate-filter-scalechroma-alphablend-scaled
 fate-filter-scalechroma-alphablend: CMD = framecrc -flags bitexact -lavfi testsrc2=s=64x64:r=1:d=1:alpha=128,format=yuva420p,scale=in_chroma_loc=topleft:out_chroma_loc=center:alphablend=uniform_color:flags=accurate_rnd+bitexact,format=yuv420p -frames:v 1
 fate-filter-scalechroma-alphablend-scaled: CMD = framecrc -flags bitexact -lavfi testsrc2=s=64x64:r=1:d=1:alpha=128,format=yuva420p,scale=96:80:in_chroma_loc=topleft:out_chroma_loc=center:alphablend=uniform_color:flags=accurate_rnd+bitexact,format=yuv420p -frames:v 1
+
+FATE_FILTER-$(call FILTERFRAMECRC, NULLSRC SCALE GEQ FORMAT ALPHABLEED) += fate-filter-alphableed fate-filter-alphableed-reset
+fate-filter-alphableed: CMD = framecrc -flags +bitexact -lavfi "nullsrc=s=128x128:r=1:d=1,format=gbrap,geq=r=if(between(Y\,60\,63)*between(X\,16\,111)\,255\,0):g=0:b=if(between(X\,60\,63)*between(Y\,16\,111)\,255\,0):a=if(between(Y\,60\,63)*between(X\,16\,111)\,255\,if(between(X\,60\,63)*between(Y\,16\,111)\,128\,0)),scale,format=rgba,alphableed=radius=16:threshold=0" -frames:v 1 -pix_fmt rgba
+fate-filter-alphableed-reset: CMD = framecrc -flags +bitexact -lavfi "nullsrc=s=128x128:r=1:d=1,format=gbrap,geq=r=if(between(Y\,60\,63)*between(X\,16\,111)\,255\,0):g=0:b=if(between(X\,60\,63)*between(Y\,16\,111)\,255\,0):a=if(between(Y\,60\,63)*between(X\,16\,111)\,255\,if(between(X\,60\,63)*between(Y\,16\,111)\,128\,0)),scale,format=rgba,alphableed=radius=2:threshold=0.502:reset_alpha=1:fill_color=0x102030@0x40" -frames:v 1 -pix_fmt rgba
 
 FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FORMAT SCALE) += fate-filter-scalechroma-matrix fate-filter-scalechroma-downscale
 fate-filter-scalechroma-matrix: CMD = framecrc -flags bitexact -lavfi testsrc2=s=64x64:r=1:d=1,format=yuv420p,scale=96:80:in_color_matrix=bt709:out_color_matrix=bt470bg:in_range=tv:out_range=tv:in_chroma_loc=topleft:out_chroma_loc=center:flags=accurate_rnd+bitexact,format=yuv420p -frames:v 1
@@ -2294,11 +2381,12 @@ fate-filter-xmedian-even-%: FMT = $(call FATE_TARGET_WORD,5)
 fate-filter-xmedian-even-%: IN = $(call FATE_TSRC2,$(call FATE_NE,$(FMT)),46x34,0.6),split=4[a][b0][c0][d0];[b0]hflip[b];[c0]vflip,negate[c];[d0]vflip[d]
 fate-filter-xmedian-even-%: CMD = framecrc -lavfi "$(IN);[a][b][c][d]xmedian=inputs=4,$(XMEDIAN_OUT);$(IN);[c][a][d][b]xmedian=inputs=4,$(XMEDIAN_OUT)"
 
-# equal to xmedian on three copies that start one frame apart
+# equal to xmedian on three copies that start one frame apart, delayed to the
+# timestamp of the center frame
 FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT SPLIT TRIM SETPTS XMEDIAN TMEDIAN) += $(addprefix fate-filter-tmedian-, yuv420p gbrp10le)
 fate-filter-tmedian-%: FMT = $(call FATE_TARGET_WORD,4)
 fate-filter-tmedian-%: IN = $(call FATE_TSRC2,$(call FATE_NE,$(FMT)),46x34,1.4)
-fate-filter-tmedian-%: CMD = framecrc -lavfi "$(IN),tmedian=radius=1:planes=5,$(XMEDIAN_OUT);$(IN),split=3[a0][b0][c0];[a0]trim=end_frame=5[a];[b0]trim=start_frame=1:end_frame=6,setpts=PTS-STARTPTS[b];[c0]trim=start_frame=2,setpts=PTS-STARTPTS[c];[a][b][c]xmedian=planes=5,$(XMEDIAN_OUT)"
+fate-filter-tmedian-%: CMD = framecrc -lavfi "$(IN),tmedian=radius=1:planes=5,$(XMEDIAN_OUT);$(IN),split=3[a0][b0][c0];[a0]trim=end_frame=5[a];[b0]trim=start_frame=1:end_frame=6,setpts=PTS-STARTPTS[b];[c0]trim=start_frame=2,setpts=PTS-STARTPTS[c];[a][b][c]xmedian=planes=5,setpts=PTS+1,$(XMEDIAN_OUT)"
 
 # equal to crop when nothing is scaled
 ZOOMPAN_IN = $(call FATE_TSRC2,$(FMT),64x48,1)

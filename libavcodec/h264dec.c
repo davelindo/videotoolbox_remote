@@ -489,7 +489,7 @@ static av_cold void h264_decode_flush(AVCodecContext *avctx)
     ff_h264_unref_picture(&h->cur_pic);
 
     h->mb_y = 0;
-    h->non_gray = 0;
+    h->intra_seen = 0;
 
     ff_h264_free_tables(h);
     h->context_initialized = 0;
@@ -499,16 +499,21 @@ static av_cold void h264_decode_flush(AVCodecContext *avctx)
         FF_HW_SIMPLE_CALL(avctx, flush);
 }
 
-static int get_last_needed_nal(H264Context *h)
+struct NALIndices {
+    int nals_needed; ///< last NAL index required for frame handoff, or a negative error
+    int last_intra;
+    int last_inter;
+};
+
+static struct NALIndices get_nal_indices(const H264Context *h)
 {
-    int nals_needed = 0;
+    struct NALIndices indices = { .last_intra = -1, .last_inter = -1 };
     int slice_type = 0;
-    int picture_intra_only = 1;
     int first_slice = 0;
     int i, ret;
 
     for (i = 0; i < h->pkt.nb_nals; i++) {
-        H2645NAL *nal = &h->pkt.nals[i];
+        const H2645NAL *nal = &h->pkt.nals[i];
         GetBitContext gb;
 
         /* packets can sometimes contain multiple PPS/SPS,
@@ -518,7 +523,7 @@ static int get_last_needed_nal(H264Context *h)
         switch (nal->type) {
         case H264_NAL_SPS:
         case H264_NAL_PPS:
-            nals_needed = i;
+            indices.nals_needed = i;
             break;
         case H264_NAL_DPA:
         case H264_NAL_IDR_SLICE:
@@ -527,14 +532,14 @@ static int get_last_needed_nal(H264Context *h)
             if (ret < 0) {
                 av_log(h->avctx, AV_LOG_ERROR, "Invalid zero-sized VCL NAL unit\n");
                 if (h->avctx->err_recognition & AV_EF_EXPLODE)
-                    return ret;
+                    return (struct NALIndices){ .nals_needed = ret };
 
                 break;
             }
             if (!get_ue_golomb_long(&gb) ||  // first_mb_in_slice
                 !first_slice ||
                 first_slice != nal->type)
-                nals_needed = i;
+                indices.nals_needed = i;
             slice_type = get_ue_golomb_31(&gb);
             if (slice_type > 9)
                 slice_type = 0;
@@ -542,15 +547,16 @@ static int get_last_needed_nal(H264Context *h)
                 slice_type -= 5;
 
             slice_type = ff_h264_golomb_to_pict_type[slice_type];
-            picture_intra_only &= (slice_type & 3) == AV_PICTURE_TYPE_I;
+            if ((slice_type & 3) == AV_PICTURE_TYPE_I)
+                indices.last_intra = i;
+            else
+                indices.last_inter = i;
             if (!first_slice)
                 first_slice = nal->type;
         }
     }
 
-    h->picture_intra_only = picture_intra_only;
-
-    return nals_needed;
+    return indices;
 }
 
 static void debug_green_metadata(const H264SEIGreenMetaData *gm, void *logctx)
@@ -636,11 +642,38 @@ static int h264_decode_late_sei(H264Context *h, int idx)
     return 0;
 }
 
+/* Return true if we know subsequent slices of the current picture will not
+ * change the current picture's gray state or intra_seen flag, allowing early
+ * frame-thread handoff. */
+static int gray_state_is_final(const H264Context *h, const struct NALIndices *indices,
+                               int nal_idx)
+{
+    const int gray = h->cur_pic_ptr->gray;
+
+    // Any subsequent intra slice would set intra_seen and clear gray.
+    if (nal_idx < indices->last_intra && (!h->intra_seen || gray))
+        return 0;
+
+    // At this point, only an inter slice could change gray.
+    if (nal_idx >= indices->last_inter)
+        return 1;
+
+    // One of the remaining inter slices could have a reference to a picture
+    // whose gray flag disagrees with the current picture. We also ignore
+    // pictures held solely for delayed output (DELAYED_PIC_REF) because they're
+    // not involved in that logic.
+    for (int i = 0; i < H264_MAX_PICTURE_COUNT; i++)
+        if ((h->DPB[i].reference & 3) && h->DPB[i].gray != gray)
+            return 0;
+
+    return 1;
+}
+
 static int decode_nal_units(H264Context *h, AVBufferRef *buf_ref,
                             const uint8_t *buf, int buf_size)
 {
     AVCodecContext *const avctx = h->avctx;
-    int nals_needed = 0; ///< number of NALs that need decoding before the next frame thread starts
+    struct NALIndices indices = { 0 };
     int idr_cleared=0;
     int dp_attached_to = -1; ///< index of the last partition B/C claimed
     int i, ret = 0;
@@ -671,10 +704,12 @@ static int decode_nal_units(H264Context *h, AVBufferRef *buf_ref,
         return ret;
     }
 
-    if (avctx->active_thread_type & FF_THREAD_FRAME)
-        nals_needed = get_last_needed_nal(h);
-    if (nals_needed < 0)
-        return nals_needed;
+    if (avctx->active_thread_type & FF_THREAD_FRAME) {
+        indices = get_nal_indices(h);
+        if (indices.nals_needed < 0)
+            return indices.nals_needed;
+        h->picture_intra_only = indices.last_inter < 0;
+    }
 
     for (i = 0; i < h->pkt.nb_nals; i++) {
         H2645NAL *nal = &h->pkt.nals[i];
@@ -738,8 +773,10 @@ static int decode_nal_units(H264Context *h, AVBufferRef *buf_ref,
                 dp_attached_to = h264_attach_partitions(h, queued, i);
 
             if (h->current_slice == 1) {
+                // Early handoff with frame threading
                 if (avctx->active_thread_type & FF_THREAD_FRAME &&
-                    i >= nals_needed && !h->setup_finished && h->cur_pic_ptr) {
+                    i >= indices.nals_needed && !h->setup_finished && h->cur_pic_ptr &&
+                    gray_state_is_final(h, &indices, i)) {
                     ret = h264_decode_late_sei(h, i);
                     if (ret < 0)
                         goto end;
@@ -1020,7 +1057,7 @@ static int finalize_frame(H264Context *h, AVFrame *dst, H264Picture *out, int *g
          out->recovered)) {
 
         if (h->skip_gray > 0 &&
-            h->non_gray && out->gray &&
+            h->intra_seen && out->gray &&
             !(h->avctx->flags2 & AV_CODEC_FLAG2_SHOW_ALL)
         )
             return 0;

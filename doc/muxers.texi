@@ -448,12 +448,30 @@ set the media encryption key identifier in hexadecimal format
 
 @item encryption_iv @var{encryption_iv}
 Set the media constant encryption IV in hexadecimal format (16 bytes). This is
-only supported with @samp{cenc-aes-cbc} encryption scheme. Setting it otherwise is no-op.
+only supported with @samp{cenc-aes-cbc} encryption scheme. If omitted, the muxer
+generates a random constant IV per track, or uses 16 zero bytes in bitexact mode.
+
+@item encryption_version @var{encryption_version}
+Set the version of ISO/IEC 23001-7 (Common Encryption) to use. Allowed values are @samp{cenc-v1}, @samp{cenc-v3}.
+With @samp{cenc-aes-ctr} encryption scheme, @samp{cenc-v1} is the default for H.264 and HEVC codecs, while VP9 and AV1 codecs always use @samp{cenc-v3}.
+@samp{cenc-aes-cbc} defaults to @samp{cenc-v3} even when @samp{cenc-v1} requested.
+@samp{cenc-v3} does not support layered HEVC and is only supported with H.264, HEVC, AV1 and VP9 video codecs.
+This option does not have effect on audio codecs.
+
+@item allow_saiz_version @var{bool}
+Allow @code{saiz} values greater than 255 by using version 1 or 2, as defined in ISO/IEC 14496-12:2026.
+When this option is enabled in conjunction with encryption, it adds the mandatory @code{saie} brand
+in @code{compatible_brands} in the @code{ftyp} box.
+This option is useful with codecs with complex subsample structures, such as HEVC or AV1.
+Without encryption, this option has no effect. When encryption is activated, only @samp{mp4} and @samp{ismv} muxers
+support this option and @samp{movflags +cmaf} is unsupported.
 
 @item encryption_scheme @var{scheme}
-configure the encryption scheme, allowed values are @samp{none},
+Configure the encryption scheme, allowed values are @samp{none},
 @samp{cenc-aes-ctr} and @samp{cenc-aes-cbc}
 The QuickTime @samp{mov} muxer does not support @samp{cenc-aes-ctr} nor @samp{cenc-aes-cbc}.
+The @samp{cenc-aes-cbc} scheme is supported only by the @samp{mp4} muxer and
+does not support RTP hinting, PCM or IAMF tracks.
 
 @item frag_duration @var{duration}
 Create fragments that are @var{duration} microseconds long.
@@ -615,8 +633,19 @@ written into the unfinished file.
 @end table
 
 @item movie_timescale @var{scale}
-Set the timescale written in the movie header box (@code{mvhd}).
-Range is 1 to INT_MAX. Default is @code{1000}.
+Set the timescale written in the movie header box (@code{mvhd}). The
+durations in the track header (@code{tkhd}) and edit list (@code{elst})
+boxes use the same timescale.
+
+Range is 0 to INT_MAX. Default is @code{0}, which derives the timescale
+from the stream time bases: the least common multiple of their
+denominators, ignoring attached pictures, but at least @code{1000}. If
+that value does not fit, @code{1000} is used. For example, video with a
+time base of 1/90000 and audio with a time base of 1/48000 give
+@code{720000}.
+
+Set it to @code{1000} to get the fixed timescale that was the default
+before.
 
 @item rtpflags @var{flags}
 Add RTP hinting tracks to the output file.
@@ -3437,6 +3466,7 @@ ffmpeg -i file.mpg -c copy \
 @section mxf, mxf_d10, mxf_opatom
 
 The @code{mxf_opatom} muxer writes one clip-wrapped essence element.
+It requires seekable output.
 It does not accept ProRes or ancillary data, including EIA-608 captions
 mapped to ANC. For ProRes, use @code{-f mxf} when OP1a is suitable.
 

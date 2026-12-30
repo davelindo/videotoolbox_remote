@@ -42,6 +42,7 @@
 #include "dec.h"
 #include "ctu.h"
 #include "data.h"
+#include "filter.h"
 #include "refs.h"
 #include "thread.h"
 #include "config_components.h"
@@ -123,7 +124,9 @@ static void ctu_nz_tl_init(TabList *l, VVCFrameContext *fc)
 
     TL_ADD(units,   ctu_count);
     TL_ADD(ctus,    ctu_count);
+    TL_ADD(cp_mv,   sps ? ctu_count * (sps->ctb_size_y / AFFINE_MIN_CU_SIZE) : 0);
     TL_ADD(deblock, ctu_count);
+    TL_ADD(db_groups, sps ? ctu_count * (sps->ctb_size_y / VVC_DEBLOCK_STEP) : 0);
     TL_ADD(sao,     ctu_count);
     TL_ADD(alf,     ctu_count);
     TL_ADD(slice_idx, ctu_count);
@@ -138,7 +141,8 @@ static void min_cb_tl_init(TabList *l, VVCFrameContext *fc)
 
     tl_init(l, 1, changed);
 
-    TL_ADD(imf,  pic_size_in_min_cb);
+    TL_ADD(imf,      pic_size_in_min_cb);
+    TL_ADD(cu_flags, pic_size_in_min_cb);
 
     for (int i = LUMA; i <= CHROMA; i++)
         TL_ADD(cb_width[i],  pic_size_in_min_cb);   //is_a0_available requires this
@@ -152,17 +156,12 @@ static void min_cb_nz_tl_init(TabList *l, VVCFrameContext *fc)
 
     tl_init(l, 0, changed);
 
-    TL_ADD(skip, pic_size_in_min_cb);
     TL_ADD(ipm,  pic_size_in_min_cb);
 
     for (int i = LUMA; i <= CHROMA; i++) {
         TL_ADD(cqt_depth[i], pic_size_in_min_cb);
-        TL_ADD(cb_pos_x[i],  pic_size_in_min_cb);
-        TL_ADD(cb_pos_y[i],  pic_size_in_min_cb);
         TL_ADD(cb_height[i], pic_size_in_min_cb);
-        TL_ADD(cp_mv[i],     pic_size_in_min_cb * MAX_CONTROL_POINTS);
         TL_ADD(cpm[i],       pic_size_in_min_cb);
-        TL_ADD(pcmf[i],      pic_size_in_min_cb);
     }
     // For luma, qp can only change at the CU level, so the qp tab size is related to the CU.
     TL_ADD(qp[LUMA], pic_size_in_min_cb);
@@ -176,20 +175,7 @@ static void min_pu_tl_init(TabList *l, VVCFrameContext *fc)
 
     tl_init(l, 1, changed);
 
-    TL_ADD(iaf, pic_size_in_min_pu);
-}
-
-static void min_pu_nz_tl_init(TabList *l, VVCFrameContext *fc)
-{
-    const VVCPPS *pps            = fc->ps.pps;
-    const int pic_size_in_min_pu = pps ? pps->min_pu_width * pps->min_pu_height : 0;
-    const int changed            = fc->tab.sz.pic_size_in_min_pu != pic_size_in_min_pu;
-
-    tl_init(l, 0, changed);
-
-    TL_ADD(msf, pic_size_in_min_pu);
-    TL_ADD(mmi, pic_size_in_min_pu);
-    TL_ADD(mvf, pic_size_in_min_pu);
+    TL_ADD(mvf_idx, pic_size_in_min_pu);
 }
 
 static void min_tu_tl_init(TabList *l, VVCFrameContext *fc)
@@ -200,14 +186,30 @@ static void min_tu_tl_init(TabList *l, VVCFrameContext *fc)
 
     tl_init(l, 1, changed);
 
-    TL_ADD(tu_joint_cbcr_residual_flag, pic_size_in_min_tu);
+    TL_ADD(tu_filter_flags, 2U * pic_size_in_min_tu);
+}
 
-    for (int i = 0; i < VVC_MAX_SAMPLE_ARRAYS; i++) {
-        TL_ADD(tu_coded_flag[i], pic_size_in_min_tu);
+static void deblock_bs_tl_init(TabList *l, VVCFrameContext *fc)
+{
+    const VVCSPS *sps   = fc->ps.sps;
+    const int ctu_count = fc->ps.pps ? fc->ps.pps->ctb_count : 0;
+    int size            = 0;
 
-        for (int vertical = 0; vertical < 2; vertical++)
-            TL_ADD(bs[vertical][i], pic_size_in_min_tu);
+    if (sps) {
+        const int c_end = sps->r->sps_chroma_format_idc ? VVC_MAX_SAMPLE_ARRAYS : 1;
+
+        for (int vertical = 0; vertical < 2; vertical++) {
+            for (int c_idx = 0; c_idx < c_end; c_idx++) {
+                const int log2_grid = ff_vvc_deblock_grid_log2(sps, c_idx, vertical);
+                fc->tab.bs_offset[vertical][c_idx] = size;
+                size += (sps->ctb_size_y >> log2_grid) * (sps->ctb_size_y >> MIN_TU_LOG2);
+            }
+        }
     }
+
+    tl_init(l, 0, fc->tab.sz.ctu_count != ctu_count || fc->tab.bs_size != size);
+    fc->tab.bs_size = size;
+    TL_ADD(bs, (size_t)ctu_count * size);
 }
 
 static void min_tu_nz_tl_init(TabList *l, VVCFrameContext *fc)
@@ -217,16 +219,6 @@ static void min_tu_nz_tl_init(TabList *l, VVCFrameContext *fc)
     const int changed            = fc->tab.sz.pic_size_in_min_tu != pic_size_in_min_tu;
 
     tl_init(l, 0, changed);
-
-    for (int i = LUMA; i <= CHROMA; i++) {
-        TL_ADD(tb_width[i],  pic_size_in_min_tu);
-        TL_ADD(tb_height[i], pic_size_in_min_tu);
-    }
-
-    for (int vertical = 0; vertical < 2; vertical++) {
-        TL_ADD(max_len_p[vertical], pic_size_in_min_tu);
-        TL_ADD(max_len_q[vertical], pic_size_in_min_tu);
-    }
 
     // For chroma, considering the joint CbCr, the QP tab size is related to the TU.
     for (int i = CB; i < VVC_MAX_SAMPLE_ARRAYS; i++)
@@ -328,9 +320,9 @@ static int frame_context_for_each_tl(VVCFrameContext *fc, int (*unary_fn)(TabLis
         min_cb_tl_init,
         min_cb_nz_tl_init,
         min_pu_tl_init,
-        min_pu_nz_tl_init,
         min_tu_tl_init,
         min_tu_nz_tl_init,
+        deblock_bs_tl_init,
         pixel_buffer_nz_tl_init,
         msm_tl_init,
         ispmf_tl_init,
@@ -1333,6 +1325,7 @@ static int wait_delayed_frame(VVCContext *s, AVFrame *output)
         if (ret >= 0 && output && delayed->output_frame->buf[0])
             av_frame_move_ref(output, delayed->output_frame);
     }
+    ff_vvc_mv_pages_free(delayed);
     l->nb_delayed--;
 
     return ret;

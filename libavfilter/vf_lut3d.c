@@ -148,7 +148,7 @@ static inline struct rgbvec interp_pyramid(const LUT3DContext *lut3d,
     const struct rgbvec c111 = lut3d->lut[next[0] * lutsize2 + next[1] * lutsize + next[2]];
     struct rgbvec c;
 
-    if (d.g > d.r && d.b > d.r) {
+    if (d.g >= d.r && d.b > d.r) {
         const struct rgbvec c001 = lut3d->lut[prev[0] * lutsize2 + prev[1] * lutsize + next[2]];
         const struct rgbvec c010 = lut3d->lut[prev[0] * lutsize2 + next[1] * lutsize + prev[2]];
         const struct rgbvec c011 = lut3d->lut[prev[0] * lutsize2 + next[1] * lutsize + next[2]];
@@ -782,9 +782,9 @@ static int parse_m3d(AVFilterContext *ctx, FILE *f)
     while (av_isspace(*p))                  \
         p++;                                \
     switch (*p) {                           \
-    case 'r': rgb_map[id] = 0; break;       \
-    case 'g': rgb_map[id] = 1; break;       \
-    case 'b': rgb_map[id] = 2; break;       \
+    case 'r': rgb_map[0] = id; break;       \
+    case 'g': rgb_map[1] = id; break;       \
+    case 'b': rgb_map[2] = id; break;       \
     }                                       \
     while (*p && !av_isspace(*p))           \
         p++;                                \
@@ -1039,14 +1039,16 @@ static int parse_cinespace(AVFilterContext *ctx, FILE *f)
 
             for (int i = 0; i < lut3d->prelut.size; ++i) {
                 float mix = (float) i / (float)(lut3d->prelut.size - 1);
-                float x = lerpf(in_min[c], in_max[c], mix), a, b;
+                float x = i < lut3d->prelut.size - 1 ? lerpf(in_min[c], in_max[c], mix) : in_max[c];
+                float a, b;
 
                 int idx = nearest_sample_index(in_prelut[c], x, 0, prelut_sizes[c]-1);
                 av_assert0(idx + 1 < prelut_sizes[c]);
 
                 a   = out_prelut[c][idx + 0];
                 b   = out_prelut[c][idx + 1];
-                mix = x - in_prelut[c][idx];
+                mix = in_prelut[c][idx + 1] - in_prelut[c][idx];
+                mix = mix > 0.0f ? (x - in_prelut[c][idx]) / mix : 1.0f;
 
                 lut3d->prelut.lut[c][i] = sanitizef(lerpf(a, b, mix));
             }
