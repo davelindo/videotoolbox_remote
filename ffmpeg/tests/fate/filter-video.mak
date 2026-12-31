@@ -926,13 +926,17 @@ fate-filter-backgroundkey-blend-%: CMD = framecrc -lavfi "$(SRC),backgroundkey=t
 FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT BILATERAL) += fate-filter-bilateral-yuv420p
 fate-filter-bilateral-yuv420p: CMD = framecrc -lavfi "$(call FATE_TSRC2,yuv420p),bilateral=sigmaS=3:sigmaR=0.2:planes=15,scale" -pix_fmt yuv420p
 
-FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT CHROMAKEY) += $(addprefix fate-filter-chromakey-, blend-yuva420p blend-yuva444p10le hard-yuva422p10le)
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT CHROMAKEY) += $(addprefix fate-filter-chromakey-, blend-yuva420p blend-yuva444p10le hard-yuva422p10le hard-yuva444p16le)
 fate-filter-chromakey-%: FMT = $(call FATE_TARGET_WORD,5)
 fate-filter-chromakey-%: SRC = $(call FATE_TSRC2,$(call FATE_NE,$(FMT)))
 fate-filter-chromakey-blend-%: CMD = framecrc -lavfi "$(SRC),chromakey=color=0x00ff00:similarity=0.2:blend=0.05,scale" -pix_fmt $(FMT)
 fate-filter-chromakey-hard-%:  CMD = framecrc -lavfi "$(SRC),chromakey=color=0x00ff00:similarity=0.4,scale" -pix_fmt $(FMT)
+# flipping the picture has to flip the result, also at the edges and with slice threads
+FATE_FILTER-$(call FILTERFRAMECRC, NULLSRC FORMAT GEQ SPLIT HFLIP VFLIP CHROMAKEY EXTRACTPLANES BLEND) += fate-filter-chromakey-flip
+fate-filter-chromakey-flip: KEY = chromakey=color=0x00ff00:similarity=0.2:blend=0.3
+fate-filter-chromakey-flip: CMD = framecrc -filter_complex_threads 3 -lavfi "nullsrc=s=32x32:r=5:d=0.4,format=yuva444p,geq=lum=0:cb=mod(37*X+91*Y+50*N\,256):cr=mod(53*X+29*Y\,256):a=0,split[a][b];[a]$(KEY),extractplanes=a[c];[b]hflip,vflip,$(KEY),hflip,vflip,extractplanes=a[d];[c][d]blend=all_expr=255*gt(abs(A-B)\,1)"
 
-FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT CHROMAHOLD) += $(addprefix fate-filter-chromahold-, hard-yuv444p blend-yuva420p yuv-yuv422p12le)
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT CHROMAHOLD) += $(addprefix fate-filter-chromahold-, hard-yuv444p hard-yuv444p16le blend-yuva420p yuv-yuv422p12le)
 fate-filter-chromahold-%: FMT = $(call FATE_TARGET_WORD,5)
 fate-filter-chromahold-%: SRC = $(call FATE_TSRC2,$(call FATE_NE,$(FMT)))
 fate-filter-chromahold-hard-%:  CMD = framecrc -lavfi "$(SRC),chromahold=color=0x00ff00:similarity=0.4,scale" -pix_fmt $(FMT)
@@ -1578,6 +1582,15 @@ fate-filter-scale-print-info-sub: REF = bicubic scaler
 FATE_FILTER-$(call ALLYES, SCALE_FILTER COLOR_FILTER LAVFI_INDEV WRAPPED_AVFRAME_ENCODER NULL_MUXER) += fate-filter-scale-zero-dim
 fate-filter-scale-zero-dim: CMD = ! run $(FFMPEG) -nostdin -hide_banner -f lavfi -i "color=c=red:s=3000x2:d=1" -vf "scale=iw/2:-2,scale=iw/3:-2,scale=iw/2:-2" -f null none
 fate-filter-scale-zero-dim: CMP = null
+
+# An oversized link must be rejected before the destination filter's
+# config_props() runs: shufflepixels allocates w*h buffers there, which
+# overflowed signed int for pad=65536:65536 before graph_check_links()
+# validated it.
+FATE_FILTER-$(call ALLYES, PAD_FILTER SHUFFLEPIXELS_FILTER COLOR_FILTER LAVFI_INDEV WRAPPED_AVFRAME_ENCODER NULL_MUXER) += fate-filter-oversize-link
+fate-filter-oversize-link: CMD = ! run $(FFMPEG) -nostdin -hide_banner -f lavfi -i "color=s=16x16:d=1,pad=65536:65536,shufflepixels" -frames:v 1 -f null -
+fate-filter-oversize-link: CMP = grep
+fate-filter-oversize-link: REF = Picture size 65536x65536 is invalid
 
 # output sizes of a 160x90 input, one output stream per case
 FATE_SCALE_SIZE = $(addprefix fate-filter-scale-size-, negative aspect expr)
