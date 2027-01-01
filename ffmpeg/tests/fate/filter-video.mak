@@ -717,8 +717,8 @@ fate-filter-tmedian:        CMD = framecrc -lavfi testsrc2=d=1:r=10,tmedian=radi
 fate-filter-tmedian-enable: CMD = framecrc -lavfi "testsrc2=d=1:r=10,tmedian=radius=2:enable=gte(t\,0.65)"
 
 FATE_LIBAVFILTER-$(CONFIG_TMEDIAN_FILTER) += fate-filter-tmedian-video-hint
-fate-filter-tmedian-video-hint: libavfilter/tests/tmedian$(EXESUF)
-fate-filter-tmedian-video-hint: CMD = run libavfilter/tests/tmedian$(EXESUF)
+fate-filter-tmedian-video-hint: $(APITESTSDIR)/api-filter-tmedian-test$(EXESUF)
+fate-filter-tmedian-video-hint: CMD = run $(APITESTSDIR)/api-filter-tmedian-test$(EXESUF)
 
 # tpad needs a valid EOF timestamp from a movie without frames
 FATE_FILTER-$(call FILTERFRAMECRC, MOVIE COLOR TPAD, LAVFI_INDEV WRAPPED_AVFRAME_DECODER) += fate-filter-movie-empty
@@ -2422,6 +2422,10 @@ fate-filter-yaepblur-%: CMD = framecrc -lavfi "$(YAEPBLUR_IN),yaepblur=planes=5,
 FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 SCALE FORMAT SPLIT NULL YAEPBLUR) += fate-filter-yaepblur-shared
 fate-filter-yaepblur-shared: CMD = framecrc -lavfi "$(call FATE_TSRC2,yuv420p,46x34),split[a][b];[a]yaepblur=planes=5;[b]null;$(call FATE_TSRC2,yuv420p,46x34)"
 
+FATE_FILTER-$(call FILTERFRAMECRC, COLOR FORMAT V360 ALPHAEXTRACT) += fate-filter-v360-zero-ray
+# The horizontal offset cancels the ray at the center of the right face.
+fate-filter-v360-zero-ray: CMD = framecrc -filter_complex "color=s=8x8:r=1:d=1,format=yuva444p,v360=e:c3x2:w=3:h=2:h_offset=-1:alpha_mask=1,alphaextract"
+
 # Top-bottom stereo with an odd view height: the second view has to stay inside
 # the chroma planes of the input and of the output frame. With vflip, a row
 # written past the end of a plane is in front of the buffer.
@@ -2456,6 +2460,32 @@ $(FATE_V360-yes): fate-filter-%: tests/data/filtergraphs/%
 $(FATE_V360-yes): CMD = framecrc -/filter_complex $(TARGET_PATH)/tests/data/filtergraphs/$(@:fate-filter-%=%)
 
 FATE_FILTER-yes += $(FATE_V360-yes)
+
+FATE_FILTER-$(call FILTERFRAMECRC, TESTSRC2 FORMAT V360) += $(addprefix fate-filter-v360-axis-, sg equisolid og)
+fate-filter-v360-axis-%: CMD = framecrc -filter_complex "testsrc2=s=31x31:r=1:d=1,format=gbrap,v360=$(call FATE_TARGET_WORD,5):flat:w=1:h=1:interp=near:alpha_mask=1"
+fate-filter-v360-axis-%: REF = $(SRC_PATH)/tests/ref/fate/filter-v360-axis
+
+# A 3x2 cubemap puts one sample on each axis, with front and back last.
+FATE_FILTER-$(call FILTERFRAMECRC, COLOR FORMAT V360 ALPHAEXTRACT) += fate-filter-v360-fisheye-back
+fate-filter-v360-fisheye-back: CMD = framecrc -filter_complex "color=s=8x8:r=1:d=1,format=yuva444p,v360=fisheye:c3x2:w=3:h=2:ih_fov=120:iv_fov=120:alpha_mask=1,alphaextract"
+
+FATE_FILTER-$(call FILTERFRAMECRC, COLOR FORMAT GEQ V360) += fate-filter-v360-ball-back
+fate-filter-v360-ball-back: CMD = framecrc -filter_complex "color=s=9x9:r=1:d=1,format=gray,geq=X+16*Y,v360=ball:c3x2:w=3:h=2"
+
+FATE_FILTER-$(call FILTERFRAMECRC, COLOR FORMAT V360 ALPHAEXTRACT) += fate-filter-v360-equisolid-fov
+# Rounding the FOV scales to float puts the four interior corners outside the disk.
+fate-filter-v360-equisolid-fov: CMD = framecrc -filter_complex "color=s=8x8:r=1:d=1,format=yuva444p,v360=e:equisolid:w=5:h=5:h_fov=194.80112:v_fov=350:alpha_mask=1,alphaextract"
+
+FATE_FILTER-$(call FILTERFRAMECRC, COLOR FORMAT V360 CROP ALPHAEXTRACT) += fate-filter-v360-equisolid-rim
+# The squared radius of (191,180) rounds below one; with equisolid input it must still be masked.
+fate-filter-v360-equisolid-rim: CMD = framecrc -filter_complex "color=s=8x8:r=1:d=1,format=yuva444p,v360=equisolid:equisolid:w=193:h=193:ih_fov=360:iv_fov=360:h_fov=120:v_fov=360:alpha_mask=1,crop=1:1:191:180,alphaextract"
+
+FATE_FILTER-$(call FILTERFRAMECRC, COLOR FORMAT V360 ALPHAEXTRACT) += fate-filter-v360-equisolid-mask
+# This grid contains points both outside and exactly on the rim (5/13, 12/13).
+fate-filter-v360-equisolid-mask: CMD = framecrc -filter_complex "color=s=8x8:r=1:d=1,format=yuva444p,v360=e:equisolid:w=13:h=13:h_fov=120:v_fov=360:alpha_mask=1,alphaextract"
+
+FATE_FILTER-$(call FILTERFRAMECRC, COLOR FORMAT V360 ALPHAEXTRACT) += fate-filter-v360-hequirect-mask
+fate-filter-v360-hequirect-mask: CMD = framecrc -filter_complex "color=s=8x8:r=1:d=1,format=yuva444p,v360=he:e:w=360:h=1:alpha_mask=1,alphaextract"
 
 FATE_SAMPLES_FFPROBE += $(FATE_METADATA_FILTER-yes)
 FATE_SAMPLES_FFMPEG += $(FATE_FILTER_SAMPLES-yes)
